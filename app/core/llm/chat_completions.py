@@ -1,10 +1,13 @@
 """Translate the existing agent protocol to GroqCloud Chat Completions."""
 import base64
 import json
+import logging
 
 import httpx
 
 from app.core.llm.base import LLMBusy, LLMError, LLMProvider, LLMResponse, Message, ToolCall
+
+log = logging.getLogger(__name__)
 
 
 def _messages(system_prompt: str, messages: list[Message]) -> list[dict]:
@@ -63,11 +66,13 @@ class GroqProvider(LLMProvider):
             ]
         try:
             response = self.client.post("chat/completions", json=payload)
-        except httpx.RequestError:
+        except httpx.RequestError as exc:
+            log.warning("GroqCloud transport failure (%s)", type(exc).__name__)
             raise LLMBusy("Could not reach GroqCloud") from None
-        if response.status_code in (429, 500, 502, 503, 504):
-            raise LLMBusy(f"GroqCloud is temporarily unavailable (HTTP {response.status_code})")
         if not response.is_success:
+            log.warning("GroqCloud request failed (HTTP %d)", response.status_code)
+            if response.status_code in (429, 500, 502, 503, 504):
+                raise LLMBusy(f"GroqCloud is temporarily unavailable (HTTP {response.status_code})")
             raise LLMError(f"GroqCloud request failed (HTTP {response.status_code})")
         try:
             reply = response.json()["choices"][0]["message"]
