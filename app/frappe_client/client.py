@@ -223,14 +223,15 @@ class FrappeClient:
 
     def get_all(self, doctype: str, fields: list[str] | None = None,
                 filters: dict | list | None = None, order_by: str | None = None,
-                max_rows: int = 2000) -> list[dict[str, Any]]:
+                max_rows: int = 2000, *, or_filters: list | None = None) -> list[dict[str, Any]]:
         """Like get_list, but reads page after page up to max_rows."""
         if fields and "*" in fields:
             fields = self._list_fields(doctype, fields, current_policy())
         rows: list[dict[str, Any]] = []
+        options = {"or_filters": or_filters} if or_filters else {}
         while len(rows) < max_rows:
             page = self.get_list(doctype, fields, filters, order_by,
-                                 limit=MAX_LIMIT, start=len(rows))
+                                 limit=MAX_LIMIT, start=len(rows), **options)
             rows.extend(page)
             if len(page) < MAX_LIMIT:
                 break
@@ -280,6 +281,29 @@ class FrappeClient:
         if method_path == "frappe.desk.query_report.run":
             return policy.sanitize_report(value)
         return policy.sanitize(value)
+
+    def search_link(self, doctype: str, text: str, *, reference_doctype: str, fieldname: str,
+                    filters: dict | None = None, start: int = 0, limit: int = 20) -> list[dict[str, str]]:
+        """Use Desk's Select permissions for choices in a verified Link field."""
+        if not self.acts_as_user:
+            raise UserLoginRequired()
+        policy = current_policy()
+        if policy.blocked("name", doctype):
+            raise FrappeError(403, "linked record IDs are unavailable")
+        self._check_query_fields(policy, doctype, filters, None)
+        params = {
+            "doctype": doctype, "txt": text, "page_length": limit,
+            "reference_doctype": reference_doctype, "link_fieldname": fieldname,
+        }
+        if filters:
+            params["filters"] = json.dumps(filters)
+        if start:
+            params["start"] = start
+        rows = self.call_method("frappe.desk.search.search_link", params)
+        if not isinstance(rows, list):
+            return []
+        return [{"value": row["value"], "label": row["value"]} for row in rows[:limit]
+                if isinstance(row, dict) and isinstance(row.get("value"), str) and row["value"]]
 
     def has_document_permission(self, doctype: str, permission: str, name: str | None = None) -> bool:
         result = self.call_method("frappe.client.has_permission", {

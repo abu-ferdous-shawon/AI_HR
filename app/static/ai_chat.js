@@ -98,6 +98,20 @@
     return format;
   }).catch(function () { return null; });
   var replyRenderer = chatUi.then(function (format) { return format?.renderReply; });
+  var createRecordUi, formLoadAttempts = 0;
+  function loadCreateRecordUi() {
+    if (!createRecordUi) {
+      var retry = formLoadAttempts++ ? '?retry=' + Date.now() : '';
+      createRecordUi = import(BASE + '/create_record_form.js' + retry).then(function (ui) {
+        ui.installFormStyles(shadow);
+        return ui;
+      }).catch(function () {
+        createRecordUi = null;
+        return null;
+      });
+    }
+    return createRecordUi;
+  }
 
   var fab = el('button', { class: 'fab', type: 'button', 'aria-label': 'Open HR Assistant', title: 'HR Assistant', text: '💬' });
   var hint = el('div', { class: 'hint', text: HINT });
@@ -147,6 +161,20 @@
   });
 
   function scrollDown() { msgs.scrollTop = msgs.scrollHeight; }
+
+  function confirmationHeaders() {
+    var csrf = window.frappe && frappe.csrf_token;
+    return headers(typeof csrf === 'string' ? { 'X-Frappe-CSRF-Token': csrf } : {});
+  }
+
+  function openCreateRecord(ui, draft) {
+    ui.openCreateRecordForm({
+      draft, messages: msgs, base: BASE, headers: confirmationHeaders,
+      addMessage: function () { return addMsg('bot', ''); }, scroll: scrollDown,
+      getConversation: function () { return convId; },
+      setConversation: function (id) { convId = id; },
+    });
+  }
 
   function showWelcome() {
     welcome.then(function (greeting) { if (!panel.hidden) greeting?.show(); });
@@ -294,13 +322,15 @@
         credentials: 'same-origin',
         headers: headers({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          message: text, conversation_id: convId, debug: debug,
+          message: text, conversation_id: convId, guided_forms: true, debug: debug,
           images: sending.map(function (i) { return { mime_type: i.mime_type, data: i.data }; }),
         }),
       });
       var data = {};
       try { data = await res.json(); } catch (e) { /* not JSON */ }
       var render = res.ok ? await replyRenderer : null;
+      var wantsCreateForm = res.ok && typeof data.form?.doctype === 'string';
+      var formUi = wantsCreateForm ? await loadCreateRecordUi() : null;
       typing.remove();
       if (chatVersion !== version) {
         setBusy(false);
@@ -309,15 +339,22 @@
 
       if (res.ok) {
         convId = data.conversation_id;
+        if (formUi) {
+          setBusy(false);
+          openCreateRecord(formUi, data.form);
+          return;
+        }
+        if (wantsCreateForm) {
+          addMsg('error', 'The create form could not load. Send “open the form” to retry.');
+          setBusy(false);
+          return;
+        }
         var answer = data.answer || '';
         var div = addMsg('bot', render ? render(answer) : answer);
         if (data.confirmation) {
           try {
             var confirmation = await import(BASE + '/mutation_confirmation.js');
-            confirmation.addConfirmation(div, data.confirmation, data.conversation_id, BASE + '/chat/confirm', function () {
-              var csrf = window.frappe && frappe.csrf_token;
-              return headers(typeof csrf === 'string' ? { 'X-Frappe-CSRF-Token': csrf } : {});
-            });
+            confirmation.addConfirmation(div, data.confirmation, data.conversation_id, BASE + '/chat/confirm', confirmationHeaders);
             scrollDown();
           } catch (error) {
             addMsg('error', 'The confirmation card could not load. Start a new proposal.');

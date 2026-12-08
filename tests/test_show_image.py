@@ -115,6 +115,19 @@ def test_the_agent_hands_the_picture_to_the_person(monkeypatch):
     assert result.pictures == [payload["result"]["image"]]
 
 
+def test_the_self_photo_prompt_ignores_old_employee_mentions(monkeypatch):
+    from app.agent.orchestrator import run_agent as run_chat
+    from app.core.llm.base import Message
+
+    fake = use(monkeypatch, Fake("/private/files/me.png"))
+    monkeypatch.setattr(agent, "get_llm", lambda: pytest.fail("Showing the caller's photo needs no LLM"))
+    result = run_chat("Show my employee photo.", CTX,
+                      history=[Message("user", "Show the photo of HR-EMP-00002")])
+    assert fake.filters == {"name": CTX.employee_id}
+    assert result.answer == "Your employee photo is shown below."
+    assert len(result.pictures) == 1
+
+
 def test_picture_download_is_owner_only():
     info = media.save_picture("a@x.com", "me.png", PNG, "image/png")
     client = TestClient(main.app)

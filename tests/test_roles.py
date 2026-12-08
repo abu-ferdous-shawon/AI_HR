@@ -24,10 +24,11 @@ class Client:
     """One fake ERP connection."""
 
     def __init__(self, user_roles=None, method_roles=None, user_error=None,
-                 method_error=None, employee=None):
+                 method_error=None, employee=None, current_user=None):
         self.user_roles, self.method_roles = user_roles, method_roles
         self.user_error, self.method_error = user_error, method_error
         self.employee = employee or dict(EMPLOYEE)
+        self.current_user = current_user
         self.calls = []
         self.session = type("Session", (), {"close": lambda self: None})()
 
@@ -42,6 +43,10 @@ class Client:
         return {"roles": [{"role": r} for r in self.user_roles or []]}
 
     def call_method(self, method, params=None):
+        if method == "hrms.api.get_current_user_info":
+            assert params is None
+            self.calls.append("current user info")
+            return self.current_user
         self.calls.append("method")
         if self.method_error:
             raise self.method_error
@@ -76,10 +81,27 @@ def test_when_the_session_cannot_tell_the_key_is_tried(monkeypatch):
     result = run(monkeypatch, session, key)
     assert (result.source, result.roles) == ("key", ("HR User",))     # automatic roles dropped
     assert result.notes == (
+        "session: current user info: no verified roles returned",
         "session: user record: no roles returned",
         "session: method pkg.get_roles: failed (404)",
         "key: user record: no roles returned",
         "key: method pkg.get_roles: ok")
+
+
+@pytest.mark.parametrize("returned_login, expected", [
+    ("ann@x.com", ("Employee", "HR Manager")),
+    ("other@x.com", ()),
+])
+def test_effective_hrms_roles_must_belong_to_the_verified_login(monkeypatch, returned_login, expected):
+    session = Client(current_user={"name": returned_login, "roles": ["All", "Employee", "HR Manager"]})
+    key = Client(employee={"name": "E1"})
+    monkeypatch.setattr(roles, "_session_client", lambda creds: session)
+    monkeypatch.setattr(roles, "get_service_client", lambda: key)
+
+    result = roles.resolve_roles("E1", CREDS, profile=profile(), verified_login="ann@x.com")
+
+    assert result.roles == expected
+    assert "current user info" not in key.calls
 
 
 def test_roles_that_only_the_automatic_ones_are_inconclusive(monkeypatch):

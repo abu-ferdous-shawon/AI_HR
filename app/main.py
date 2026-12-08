@@ -4,16 +4,16 @@ import logging
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, Response
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from app.config import settings
 from app.agent.orchestrator import run_agent
@@ -37,7 +37,8 @@ from app.core.secret_store import PLAINTEXT_SEEN
 from app.core.turn_trace import TurnTrace, capture_turn
 from app.knowledge_packs.loader import active_packs
 from app.mutations.confirmation import bind, confirmations, execute_mutation
-from app.mutations.service import MutationFailure, Operation
+from app.mutations import record_form
+from app.mutations.service import MutationFailure, MutationRequest, Name, Operation, frappe_failure, prepare_mutation
 
 for noisy in ("httpx", "httpcore", "urllib3", "google_genai"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
@@ -210,7 +211,7 @@ def _uses_user_session(ctx: UserContext) -> bool:
 
 MAX_CONVERSATIONS = 500   # oldest are dropped beyond this
 KEEP_USER_TURNS = 6       # how many recent questions the model remembers
-_store: OrderedDict[tuple[str, str, str], tuple[list[Message], Vault]] = OrderedDict()
+_store: OrderedDict[tuple[str, str, str], tuple[list[Message], Vault, record_form.RecordForm | None]] = OrderedDict()
 _lock = Lock()
 
 
@@ -226,9 +227,19 @@ def _signed_in_history(messages: list[Message]) -> list[Message]:
             for message in messages if message.role == "user"][-KEEP_USER_TURNS:]
 
 
+def _save_conversation(key: tuple[str, str, str], history: list[Message], vault: Vault,
+                       form: record_form.RecordForm | None = None) -> None:
+    """Update conversation history while the caller holds the store lock."""
+    _store[key] = (history, vault, form)
+    _store.move_to_end(key)
+    while len(_store) > MAX_CONVERSATIONS:
+        _store.popitem(last=False)
+
+
 # ---------- the web page ----------
 
 PAGE_HEADERS = {
+    "Cache-Control": "no-cache",
     "Content-Security-Policy": "default-src 'self'; img-src 'self' data: blob:; "
                                "style-src 'self' 'unsafe-inline'; "
                                "script-src 'self' 'unsafe-inline'",
@@ -260,6 +271,12 @@ def widget_script():
 @app.get("/mutation_confirmation.js", include_in_schema=False)
 def mutation_confirmation_script():
     return FileResponse(STATIC_DIR / "mutation_confirmation.js", media_type="application/javascript",
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"})
+
+
+@app.get("/create_record_form.js", include_in_schema=False)
+def create_record_form_script():
+    return FileResponse(STATIC_DIR / "create_record_form.js", media_type="application/javascript",
                         headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"})
 
 
@@ -344,6 +361,8 @@ class ChatRequest(BaseModel):
                                         pattern=r"^[A-Za-z0-9_-]+$")
     images: list[ImageIn] = Field(default_factory=list, max_length=3)
     debug: bool = False
+    guided_create: bool = False
+    guided_forms: bool = False
 
 
 class FileInfo(BaseModel):
@@ -389,6 +408,17 @@ class MutationResult(BaseModel):
     answer: str
 
 
+class CreateRecordProposal(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    conversation_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    doctype: Name
+    operation: record_form.FormOperation = "create"
+    name: Name | None = None
+    modified: str | None = Field(default=None, min_length=1, max_length=80)
+    payload: dict[str, JsonValue] = Field(max_length=24)
+
+
 class ChatDebug(BaseModel):
     session_id: str
     rewritten_query: dict[str, JsonValue]
@@ -406,6 +436,7 @@ class ChatResponse(BaseModel):
     files: list[FileInfo] = Field(default_factory=list)
     pictures: list[PictureInfo] = Field(default_factory=list)
     confirmation: MutationCard | None = Field(default=None, exclude_if=lambda value: value is None)
+    form: record_form.RecordForm | None = Field(default=None, exclude_if=lambda value: value is None)
     debug: ChatDebug | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -475,6 +506,21 @@ def chat(request: Request, body: ChatRequest, ctx: UserContext = Depends(current
                     f"rejected_{exc.status_code}", started, trace)
         raise
     own_login = creds if uses_user_session else None
+    key = (sites.current_site().name, ctx.user_id, cid)
+    with _lock:
+        saved = _store.get(key)
+    saved_form = saved[2] if saved else None
+    if (saved_form and own_login and settings.frappe_auth_mode == "user_session"
+            and (body.guided_forms or body.guided_create)
+            and not images and record_form.is_form_follow_up(body.message)):
+        trace.intent = "record_form"
+        trace.matched_doctypes = [saved_form.doctype]
+        latency = _audit_chat(request, ctx, cid, body, 0, "ok", started, trace)
+        return ChatResponse(
+            answer=f"Continue filling in the {saved_form.doctype} form.",
+            conversation_id=cid, form=saved_form,
+            debug=_chat_debug(body, ctx, own_login, cid, trace, latency),
+        )
     reply = " ".join(body.message.casefold().strip().rstrip(".!").replace(",", " ").split())
     if (own_login and settings.frappe_auth_mode == "user_session" and body.conversation_id
             and not images and reply in _PROPOSAL_REPLIES):
@@ -489,16 +535,17 @@ def chat(request: Request, body: ChatRequest, ctx: UserContext = Depends(current
                 conversation_id=cid, confirmation=card,
                 debug=_chat_debug(body, ctx, own_login, cid, trace, latency),
             )
-    key = (sites.current_site().name, ctx.user_id, cid)  # tied to site and user  # tied to the user, so IDs cannot be borrowed
-
-    with _lock:
-        saved = _store.get(key)
     history, vault = (list(saved[0]), saved[1]) if saved else ([], None)
     if own_login:
         history, vault = _signed_in_history(history), None
     try:
         with use_credentials(own_login), capture_turn(trace):
-            result = run_agent(body.message, ctx, history=history, vault=vault, images=images)
+            options = {}
+            if body.guided_create or body.guided_forms:
+                options["guided_create"] = True
+            if body.guided_forms:
+                options["guided_update"] = True
+            result = run_agent(body.message, ctx, history=history, vault=vault, images=images, **options)
     except LLMBusy:
         log.warning("LLM busy for %s", ctx.user_id)
         _audit_chat(request, ctx, cid, body, len(images), "llm_busy", started, trace)
@@ -514,12 +561,10 @@ def chat(request: Request, body: ChatRequest, ctx: UserContext = Depends(current
         raise
     with _lock:
         if own_login:
-            _store[key] = (_signed_in_history(result.messages), Vault())
+            _save_conversation(key, _signed_in_history(result.messages), Vault(),
+                               result.record_form.model_copy(update={"payload": {}}) if result.record_form else None)
         else:
-            _store[key] = (trim(result.messages), result.vault)
-        _store.move_to_end(key)
-        while len(_store) > MAX_CONVERSATIONS:
-            _store.popitem(last=False)
+            _save_conversation(key, trim(result.messages), result.vault)
 
     card = None
     if result.mutation:
@@ -532,9 +577,87 @@ def chat(request: Request, body: ChatRequest, ctx: UserContext = Depends(current
                      user=ctx.user_id, conversation=cid, operation=card.operation, doctype=card.doctype)
     latency = _audit_chat(request, ctx, cid, body, len(images), "ok", started, trace, result)
     return ChatResponse(answer=strip_source_references(result.answer), conversation_id=cid, confirmation=card,
+                        form=result.record_form,
                         files=[FileInfo(**f) for f in result.files],
                         pictures=[PictureInfo(**p) for p in result.pictures],
                         debug=_chat_debug(body, ctx, own_login, cid, trace, latency))
+
+
+@contextmanager
+def _record_form_login(ctx: UserContext, creds: Credentials | None):
+    if creds is None or settings.frappe_auth_mode != "user_session" or _is_dev(ctx):
+        raise HTTPException(403, "Sign in with your own Frappe account to change a record.")
+    try:
+        with use_credentials(creds):
+            yield get_frappe_client()
+    except FrappeError as exc:
+        failure = frappe_failure(exc)
+        raise HTTPException(failure.status, str(failure)) from None
+    except MutationFailure as exc:
+        raise HTTPException(exc.status, str(exc)) from None
+
+
+@app.get("/chat/create-form")
+@app.get("/chat/record-form")
+def create_record_schema(doctype: Name = Query(), ctx: UserContext = Depends(current_user),
+                         creds: Credentials | None = Depends(request_credentials),
+                         operation: record_form.FormOperation = "create", name: Name | None = None):
+    with _record_form_login(ctx, creds) as client:
+        return record_form.form_schema(client, ctx, doctype, operation, name)
+
+
+@app.get("/chat/create-form/choices")
+@app.get("/chat/record-form/choices")
+def create_record_choices(
+    doctype: Name = Query(),
+    field: str = Query(pattern=r"^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)?$", max_length=140),
+    q: str = Query(default="", max_length=140),
+    company: str | None = Query(default=None, max_length=140),
+    ctx: UserContext = Depends(current_user),
+    creds: Credentials | None = Depends(request_credentials),
+    start: int = Query(default=0, ge=0, le=10000),
+    operation: record_form.FormOperation = "create",
+):
+    with _record_form_login(ctx, creds) as client:
+        wait = gateway.form_limiter.hit(f"{sites.current_site().name}:{ctx.user_id}")
+        if wait:
+            raise HTTPException(429, gateway.wait_message(wait), headers={"Retry-After": str(wait)})
+        return {"choices": record_form.link_choices(client, ctx, doctype, field, q.strip(), company, start, operation)}
+
+
+@app.get("/chat/record-form/records")
+def update_record_choices(
+    doctype: Name = Query(), q: str = Query(default="", max_length=140),
+    start: int = Query(default=0, ge=0, le=10000),
+    ctx: UserContext = Depends(current_user), creds: Credentials | None = Depends(request_credentials),
+):
+    with _record_form_login(ctx, creds) as client:
+        wait = gateway.form_limiter.hit(f"{sites.current_site().name}:{ctx.user_id}")
+        if wait:
+            raise HTTPException(429, gateway.wait_message(wait), headers={"Retry-After": str(wait)})
+        return {"choices": record_form.draft_choices(client, ctx, doctype, q.strip(), start)}
+
+
+@app.post("/chat/create-form")
+@app.post("/chat/record-form")
+def propose_record_creation(body: CreateRecordProposal, ctx: UserContext = Depends(current_user),
+                            creds: Credentials | None = Depends(request_credentials)):
+    cid = body.conversation_id or uuid.uuid4().hex
+    with _record_form_login(ctx, creds) as client:
+        wait = gateway.chat_limiter.hit(ctx.user_id)
+        if wait:
+            raise HTTPException(429, gateway.wait_message(wait), headers={"Retry-After": str(wait)})
+        try:
+            request = MutationRequest(operation=body.operation, doctype=body.doctype, name=body.name, payload=body.payload)
+        except ValidationError:
+            raise HTTPException(422, "Check the field values and table rows.") from None
+        prepared = prepare_mutation(client, ctx, request)
+        if body.operation == "update" and prepared.modified != body.modified:
+            raise MutationFailure(409, "The record changed after the edit form loaded. Close this form and reopen the record.")
+        card = MutationCard(**confirmations.issue(bind(ctx, cid, creds), prepared))
+    audit.record("mutation", decision="propose", state="pending", site=sites.current_site().name,
+                 user=ctx.user_id, conversation=cid, operation=card.operation, doctype=card.doctype)
+    return {"conversation_id": cid, "confirmation": card}
 
 
 @app.post("/chat/confirm", response_model=MutationResult)
@@ -554,6 +677,13 @@ def confirm_change(body: MutationDecision, ctx: UserContext = Depends(current_us
     except MutationFailure as exc:
         audit.record("mutation", **event, state="rejected", status=exc.status)
         raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    if result["state"] == "executed" and result["operation"] in ("create", "update"):
+        key = (sites.current_site().name, ctx.user_id, body.conversation_id)
+        with _lock:
+            saved = _store.get(key)
+            if (saved and saved[2] and saved[2].doctype == result["doctype"]
+                    and saved[2].operation == result["operation"]):
+                _save_conversation(key, saved[0], saved[1])
     audit.record("mutation", **event, state=result["state"],
                  operation=result["operation"], doctype=result["doctype"])
     return MutationResult(**result)

@@ -38,15 +38,15 @@ def _find_file_path(ctx: UserContext, src: ImageSource):
     """Find the stored file path. Every branch starts from the caller's own ID."""
     frappe = get_frappe_client()
     if src.scope == "own_employee":
-        rows = frappe.get_list(src.doctype, ["*"], filters={"name": ctx.employee_id}, limit=1)
+        rows = frappe.get_list(src.doctype, [src.field], filters={"name": ctx.employee_id}, limit=1)
         return rows[0].get(src.field) if rows else None
     if src.scope == "company":
-        rows = frappe.get_list("Employee", ["*"], filters={"name": ctx.employee_id}, limit=1)
+        rows = frappe.get_list("Employee", ["company"], filters={"name": ctx.employee_id}, limit=1)
         company = rows[0].get("company") if rows else None
         return frappe.get_doc(src.doctype, company).get(src.field) if company else None
 
     if src.scope == "own_user":
-        rows = frappe.get_list("Employee", ["*"], filters={"name": ctx.employee_id}, limit=1)
+        rows = frappe.get_list("Employee", ["user_id"], filters={"name": ctx.employee_id}, limit=1)
         login = rows[0].get("user_id") if rows else None
         if not login:
             return None
@@ -89,6 +89,8 @@ def show_image(ctx: UserContext, source: str | None = None) -> dict:
     try:
         data, mime = get_frappe_client().get_file(str(file_path))
     except FrappeError as exc:
+        if exc.status_code in (401, 403) or exc.error_type == "PermissionError":
+            raise
         log.warning("Could not load %s for %s: %s", source, ctx.user_id, exc)
         return {"message": "A picture is on record, but it could not be loaded."}
 

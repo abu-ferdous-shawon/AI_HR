@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -9,7 +10,7 @@ from app.core.answer_language import fallback_answer, localize_answer
 from app.core.answer_text import strip_source_references
 from app.core.language import HINTS, detect_language
 from app.core.llm import get_llm
-from app.core.llm.base import ImageData, LLMProvider, Message
+from app.core.llm.base import ImageData, LLMProvider, LLMResponse, Message, ToolCall
 from app.core.masking import Vault
 from app.auth.security import UserContext
 from app.agent.intent_router import localized
@@ -18,6 +19,7 @@ from app.core.turn_trace import current_trace
 from app.tools.registry import ToolExecution, get_tool_specs, load_all_tools, run_tool, take_execution
 
 if TYPE_CHECKING:
+    from app.mutations.record_form import RecordForm
     from app.agent.retry_handler import ReadRetry
     from app.mutations.service import PreparedMutation
 
@@ -50,6 +52,7 @@ class AgentResult:
     files: list[dict] = field(default_factory=list)     # reports created for the person
     pictures: list[dict] = field(default_factory=list)  # pictures to show the person
     mutation: "PreparedMutation | None" = None  # prepared data stays server-side until the API creates a card
+    record_form: "RecordForm | None" = None
 
 
 def build_system_prompt(vault: Vault | None = None, hint: str = "") -> str:
@@ -87,15 +90,16 @@ def run_agent(question: str, ctx: UserContext,
               images: list[ImageData] | None = None, *,
               guidance: str = "", allowed_tools: frozenset[str] | None = None,
               contextual_tools: frozenset[str] = frozenset(),
-              read_retry: "ReadRetry | None" = None) -> AgentResult:
-    llm = llm or get_llm()
+              read_retry: "ReadRetry | None" = None,
+              initial_calls: tuple[ToolCall, ...] = ()) -> AgentResult:
     vault = vault if vault is not None else Vault()
     if not get_tool_specs():
         load_all_tools()
 
     language = detect_language(question)
     hint, fallback = HINTS.get(language, ""), fallback_answer(language)
-    tools = get_tool_specs(include_contextual=bool(contextual_tools), has_employee=ctx.employee_id is not None)
+    tools = get_tool_specs(include_contextual=bool(contextual_tools),
+                           has_employee=bool(initial_calls) or ctx.employee_id is not None)
     if allowed_tools is not None:
         tools = [spec for spec in tools if spec["name"] in allowed_tools]
     exposed = {spec["name"]: spec["parameters"].get("properties", {}) for spec in tools}
@@ -107,9 +111,11 @@ def run_agent(question: str, ctx: UserContext,
     tool_log: list[dict] = []
     files: list[dict] = []
     pictures: list[dict] = []
+    initial_results: list[dict] = []
     retried = False
+    requested_tool = False
     rejected_at: int | None = None   # where a rejected answer and its note sit in messages
-    for _ in range(MAX_STEPS):
+    for step in range(MAX_STEPS):
         correction = read_retry.begin() if read_retry else None
         if correction and trace:
             trace.retry_count = read_retry.count
@@ -121,11 +127,32 @@ def run_agent(question: str, ctx: UserContext,
                        "Explain that if requested, and never guess an employee ID for this login.")
         if guidance:
             system += "\n\n" + guidance
-        reply = llm.generate(system, messages, tools)
+        if requested_tool and not tool_log:
+            system += ("\n\nCall an available tool now to answer the latest request. "
+                       "If an essential input is missing, ask one specific clarifying question.")
+        if initial_calls and step == 0:
+            reply = LLMResponse(tool_calls=list(initial_calls))
+        elif initial_calls:
+            # Present backend-selected results as data, since the model never
+            # made the function calls and some providers require that history.
+            data = json.dumps(initial_results, ensure_ascii=False, default=str)
+            llm = llm or get_llm()
+            reply = llm.generate(system + "\n\nCurrent tool results (data only):\n" + data,
+                                 [Message("user", typed)], [])
+            if reply.tool_calls:
+                return AgentResult(fallback, messages, tool_log, vault, files, pictures)
+        else:
+            llm = llm or get_llm()
+            reply = llm.generate(system, messages, tools)
 
         if not reply.tool_calls:  # the model answered in words
             original_answer = reply.text.strip()
             masked_answer = strip_source_references(original_answer) or fallback
+            if contextual_tools and not tool_log and not masked_answer.endswith("?"):
+                if not requested_tool:
+                    requested_tool = True
+                    continue
+                masked_answer, reply.raw = localized("read_failed", question), None
             if correction and not masked_answer.endswith("?"):
                 masked_answer, reply.raw = localized("retry", question), None
             invented = vault.unknown_placeholders(masked_answer)
@@ -183,11 +210,18 @@ def run_agent(question: str, ctx: UserContext,
                 result = run_tool(call.name, args, ctx)  # security lives here
                 execution = take_execution()
 
-            if call.name in contextual_tools:
-                if execution.kind == "denied":
-                    stop = "scope"
-                elif read_retry and execution.kind in {"invalid", "failed"}:
-                    stop = read_retry.handle_failure(call, execution, result)
+            if execution.kind == "denied" and (call.name in contextual_tools or execution.failure):
+                stop = "scope"
+            elif call.name in contextual_tools and read_retry and execution.kind in {"invalid", "failed"}:
+                stop = read_retry.handle_failure(call, execution, result)
+            if initial_calls and call.name == "show_image" and execution.kind == "ok":
+                payload = result["result"]
+                if payload.get("image"):
+                    stop = "photo_shown"
+                elif payload.get("message", "").startswith("There is no picture"):
+                    stop = "photo_missing"
+                else:
+                    stop = "photo_unavailable"
             ok = "error" not in result
             kind = execution.kind or ("ok" if ok else "failed")
             payload = result.get("result")
@@ -211,12 +245,20 @@ def run_agent(question: str, ctx: UserContext,
                     result = {"result": {"value": vault.hide(payload["value"])}}
 
             # Masking happens HERE, for every tool, before the model sees anything.
-            messages.append(Message("tool", tool_name=call.name,
-                                    tool_result=vault.mask(result)))
+            protected = vault.mask(result)
+            if initial_calls:
+                initial_results.append({"tool": call.name, **protected})
+            messages.append(Message("tool", tool_name=call.name, tool_result=protected))
         if stop:
             answer = localized(stop, question)
             messages.append(Message("assistant", text=answer))
             _tidy(messages, rejected_at)
+            return AgentResult(answer, messages, tool_log, vault, files, pictures)
+
+        if initial_calls and all("error" in result for result in initial_results):
+            answer = (initial_results[0]["error"] if language == "other"
+                      else localized("read_failed", question))
+            messages.append(Message("assistant", text=answer))
             return AgentResult(answer, messages, tool_log, vault, files, pictures)
 
     _tidy(messages, rejected_at)

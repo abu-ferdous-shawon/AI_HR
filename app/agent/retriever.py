@@ -10,14 +10,18 @@ from app.auth.security import AccessDenied, UserContext
 from app.core.sites import SiteConfig
 from app.frappe_client.client import FrappeClient, FrappeError, NON_COLUMN_TYPES
 from app.frappe_client.schema_extractor import INTERNAL
-from app.indexer.alias_resolver import normalize
+from app.indexer.alias_resolver import fuzzy_aliases, named_targets, normalize, transposed_aliases
 from app.indexer.embeddings import EmbeddingError, create_embedder
-from app.indexer.sync import open_snapshot
+from app.indexer.sync import has_matching_embeddings, open_snapshot
 from app.indexer.vector_store import IndexError, read_json, read_tier, search_tier
 from app.knowledge_packs.loader import KnowledgePack, VocabularyEntry, active_packs
 from app.knowledge_packs.redactor import current_policy
 
 _CANDIDATES = 4
+_READ_TARGET = re.compile(
+    r"^(?:please )?(?:list|show(?: me)?|find|search(?: for)?|get|see|display|view) "
+    r"(?:(?:the|my|all|draft|submitted|recent|latest|first|last|\d+) )*"
+)
 _MAX_FIELDS = 18
 _COMMON = ("status", "docstatus", "posting_date", "transaction_date", "attendance_date", "date", "company", "employee", "reports_to", "employee_name")
 _REPORT_WORDS = re.compile(r"\b(report|register|sheet|analysis|summary|aging|ledger)\b", re.I)
@@ -67,13 +71,6 @@ def self_filters(doctype: str, user: UserContext) -> list:
 
 def _matches(text: str, name: str) -> bool:
     return bool(name) and f" {name} " in f" {text} "
-
-
-def _named_targets(text: str, aliases: dict[str, list[str]]) -> list[str]:
-    # Very short aliases match only the entire query.
-    matched = (alias for alias in sorted(aliases, key=lambda key: (-len(key), key))
-               if alias == text or (len(alias) >= 3 and _matches(text, alias)))
-    return list(dict.fromkeys(name for alias in matched for name in aliases[alias]))
 
 
 def _pruned_fields(schema: dict, ranked: list[dict], packs: tuple[KnowledgePack, ...]) -> list[dict]:
@@ -171,53 +168,77 @@ def retrieve(site: SiteConfig, client: FrappeClient, user: UserContext, query: s
     context = ReadContext(client, user)
     packs = active_packs(site)
     try:
-        with open_snapshot(site, packs) as (path, manifest):
+        with open_snapshot(site, packs, require_embedding=False) as (path, manifest):
             aliases = read_json(path / "alias_map.json")
             keywords = read_json(path / "business_keywords.json")
-            table_cards, table_vectors = read_tier(path, "table_index")
-            report_cards, report_vectors = read_tier(path, "report_index")
-            field_cards, field_vectors = read_tier(path, "field_index")
+            tiers = {}
+            if has_matching_embeddings(site, manifest):
+                tiers = {name: read_tier(path, name) for name in ("table_index", "report_index", "field_index")}
     except (RuntimeError, OSError, ValueError):
         return context
 
     terms = normalize(query)
-    explicit = [name for name in _named_targets(terms, aliases)
+    without_account_scope = re.sub(r"\b(?:in|on|under|for) (?:my|our|this|your) account\b", "", terms).strip()
+    if without_account_scope != terms and (named_targets(without_account_scope, aliases)
+                                           or fuzzy_aliases(without_account_scope, aliases)
+                                           or transposed_aliases(without_account_scope, aliases)):
+        terms = without_account_scope
+    explicit = [name for name in named_targets(terms, aliases)
                 if name not in _NON_QUERYABLE and name in manifest["schemas"]
                 and not manifest["schemas"][name]["istable"]]
-    report_exact = [card["key"] for card in report_cards if _matches(terms, normalize(card["key"]))]
+    report_exact = [name for name in manifest["reports"] if _matches(terms, normalize(name))]
+    if not report_exact:
+        intro = _READ_TARGET.match(terms)
+        typo_aliases = []
+        if intro:
+            typo_aliases = transposed_aliases(terms[intro.end():], aliases, prefix_only=True)
+        elif not explicit:
+            typo_aliases = transposed_aliases(terms, aliases)
+        corrected = {name for alias in typo_aliases for name in aliases[alias]
+                     if name not in _NON_QUERYABLE and name in manifest["schemas"]
+                     and not manifest["schemas"][name]["istable"]}
+        if len(corrected) == 1:
+            explicit = list(dict.fromkeys([*corrected, *explicit]))
     candidates = explicit[:_CANDIDATES]
+    if not candidates:
+        candidates = list(dict.fromkeys(
+            name for alias in fuzzy_aliases(terms, aliases) for name in aliases[alias]
+            if name not in _NON_QUERYABLE and name in manifest["schemas"]
+            and not manifest["schemas"][name]["istable"]
+        ))[:_CANDIDATES]
     report_names = report_exact[:2]
     ranked_fields: dict[str, list[str]] = {}
     embedding = None
     try:
-        embedding = create_embedder(site)
-        vectors = list(embedding.encode([query[:1500]], query=True))
-        if len(vectors) != 1:
-            raise EmbeddingError("Expected one query embedding.")
+        if tiers:
+            embedding = create_embedder(site)
+            vectors = list(embedding.encode([query[:1500]], query=True))
+            if len(vectors) != 1:
+                raise EmbeddingError("Expected one query embedding.")
 
-        class QueryVector:
-            dimension = embedding.dimension
+            class QueryVector:
+                dimension = embedding.dimension
 
-            def encode(self, texts, *, query):
-                return vectors
+                def encode(self, texts, *, query):
+                    return vectors
 
-        prepared = QueryVector()
-        if not candidates:
-            suggestions = search_tier(table_cards, table_vectors, prepared, query, 10)
-            matches = dict.fromkeys([
-                *_named_targets(terms, keywords),
-                *(hit["key"] for hit in suggestions if hit["score"] > 0.20),
-            ])
-            candidates = [name for name in matches if name not in _NON_QUERYABLE
-                          and name in manifest["schemas"] and not manifest["schemas"][name]["istable"]][:_CANDIDATES]
-        if _REPORT_WORDS.search(query) and not report_names:
-            report_names = [hit["key"] for hit in search_tier(
-                report_cards, report_vectors, prepared, query, 3,
-            ) if hit["score"] > 0.32][:2]
-        for name in candidates:
-            ranked_fields[name] = [hit["data"]["fieldname"] for hit in search_tier(
-                field_cards, field_vectors, prepared, query, _MAX_FIELDS, name,
-            )]
+            prepared = QueryVector()
+            if not candidates:
+                suggestions = search_tier(*tiers["table_index"], prepared, query, 10)
+                matches = dict.fromkeys([
+                    *named_targets(terms, keywords),
+                    *(hit["key"] for hit in suggestions if hit["score"] > 0.20),
+                ])
+                candidates = [name for name in matches if name not in _NON_QUERYABLE
+                              and name in manifest["schemas"] and not manifest["schemas"][name]["istable"]][:_CANDIDATES]
+            if _REPORT_WORDS.search(query) and not report_names:
+                report_names = [hit["key"] for hit in search_tier(
+                    *tiers["report_index"], prepared, query, 3,
+                ) if hit["score"] > 0.32][:2]
+            for name in candidates:
+                ranked_fields[name] = [hit["data"]["fieldname"] for hit in search_tier(
+                    *tiers["field_index"], prepared, query, _MAX_FIELDS, name,
+                )]
     except (EmbeddingError, IndexError, ValueError):
         pass  # Exact aliases and report names still work during an embedding outage.
     finally:
@@ -234,8 +255,13 @@ def retrieve(site: SiteConfig, client: FrappeClient, user: UserContext, query: s
         if not schema or schema["istable"]:
             continue
         try:
+            ranked = ranked_fields.get(name)
+            if ranked is None:
+                ranked = [field["fieldname"] for field in schema["fields"]
+                          if _matches(terms, normalize(field["fieldname"]))
+                          or _matches(terms, normalize(field["label"] or ""))]
             context.schemas[name] = _verify_schema(
-                context, schema, _pruned_fields(schema, ranked_fields.get(name, []), packs),
+                context, schema, _pruned_fields(schema, ranked, packs),
             )
         except FrappeError as exc:
             if (exc.status_code in (401, 403) or exc.error_type == "PermissionError") and name in explicit and not report_exact:

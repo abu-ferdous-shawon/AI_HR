@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from datetime import date
 from types import SimpleNamespace
 
@@ -88,6 +89,135 @@ def test_indexed_metadata_is_checked_with_the_user_and_pruned_before_model(site_
     assert "Leave Summary" not in view
     assert "child_tables" not in view
     assert "LEAVE-1" not in view
+
+
+def test_named_reads_work_with_a_different_embedding_provider(site_index, monkeypatch):
+    from app.indexer.sync import sync_metadata
+
+    site, _ = site_index
+    sync_metadata(site)
+    changed = site.model_copy(update={"embedding_provider": "gemini"})
+    observed = []
+
+    def get_list(doctype, fields, filters, limit):
+        observed.append(doctype)
+        return [{"name": "LEAVE-1", "employee": USER.employee_id}] if doctype == "Leave Application" else []
+
+    client = SimpleNamespace(get_list=get_list, call_method=lambda *args: {})
+    monkeypatch.setattr("app.agent.retriever.create_embedder",
+                        lambda *_: pytest.fail("Incompatible embeddings must not be queried"))
+    result = retrieve(changed, client, USER, "Show Leave Application and run Leave Summary")
+
+    assert set(result.schemas) == {"Leave Application"}
+    assert set(result.reports) == {"Leave Summary"}
+    assert "Leave Application" in observed
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+def test_misspelled_quotation_read_verifies_the_actual_doctype(site_index, monkeypatch, tmp_path, allowed):
+    site, _ = site_index
+    quotation = {"name": "Quotation", "module": "Selling", "istable": False, "relationships": [],
+                 "workflow_states": [], "status_options": [], "fields": []}
+    (tmp_path / "alias_map.json").write_text('{"quotation": ["Quotation"], "quotations": ["Quotation"]}')
+    (tmp_path / "business_keywords.json").write_text("{}")
+    monkeypatch.setattr("app.agent.retriever.open_snapshot",
+                        lambda *args, **kwargs: nullcontext((tmp_path, {
+                            "schemas": {"Quotation": quotation}, "reports": {},
+                        })))
+    monkeypatch.setattr("app.agent.retriever.has_matching_embeddings", lambda *_: False)
+    checked = []
+
+    def get_list(doctype, fields, filters, limit):
+        checked.append(doctype)
+        if doctype == "Quotation" and not allowed:
+            raise FrappeError(403, "Denied")
+        return []
+
+    result = retrieve(site, SimpleNamespace(get_list=get_list), USER, "List the latest 5 qoutations")
+    assert checked[0] == "Quotation"
+    assert result.denied_target is not allowed
+    assert ("Quotation" in result.schemas) is allowed
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("Show my approved leave applications that overlap 2026-10-01 through 2026-10-31. "
+     "Include dates, leave types, and the total approved days per type.",
+     [("get_my_leave_history", {"from_date": "2026-10-01", "to_date": "2026-10-31", "status": "Approved"})]),
+    ("Show my shift requests from 2026-10-01 to 2026-10-31 and the shift assigned to me on 2026-10-20.",
+     [("get_employee_records", {"record_type": "shift_request", "scope": "self",
+                                 "from_date": "2026-10-01", "to_date": "2026-10-31"}),
+      ("get_employee_records", {"record_type": "shift_assignment", "scope": "self", "status": "Active",
+                                 "from_date": "2026-10-20", "to_date": "2026-10-20"})]),
+    ("List approved leave that overlaps 2026-10-01 through 2026-10-31 across the company, "
+     "then show approved leave days by type.",
+     [("get_employee_records", {"record_type": "leave_application", "scope": "company", "status": "Approved",
+                                 "from_date": "2026-10-01", "to_date": "2026-10-31"}),
+      ("summarize_employee_records", {"record_type": "leave_application", "scope": "company", "status": "Approved",
+                                      "from_date": "2026-10-01", "to_date": "2026-10-31",
+                                      "aggregation": "total_days", "group_by": "leave_type"})]),
+])
+def test_scoped_hr_reads_use_current_request_and_verified_scope(monkeypatch, question, expected):
+    from app.core import agent
+
+    monkeypatch.setattr(orchestrator, "retrieve", lambda *_: pytest.fail("This read has an explicit tool path"))
+    monkeypatch.setattr(agent, "run_tool", lambda *_: {"result": {"count": 1}})
+
+    def summarize(system, messages, tools):
+        assert not tools
+        assert messages == [Message("user", question)]
+        assert '"count": 1' in system
+        return LLMResponse(text="Here are the matching records.")
+
+    with use_credentials(TOKEN):
+        result = orchestrator.run_agent(
+            question, USER, history=[Message("user", "Create a shift request for someone else")],
+            llm=SimpleNamespace(generate=summarize),
+        )
+    assert [(record["tool"], record["args"]) for record in result.tool_log] == expected
+
+
+def test_holiday_permission_denial_stops_before_the_model_can_retry(monkeypatch):
+    from app.tools.hr import holidays
+
+    calls = []
+
+    def deny(doctype, fields, filters, limit):
+        calls.append((doctype, fields, filters))
+        raise FrappeError(403, "not for disclosure", error_type="PermissionError")
+
+    monkeypatch.setattr(holidays, "get_frappe_client", lambda: SimpleNamespace(get_list=deny))
+    model = SimpleNamespace(generate=lambda *_: pytest.fail("No model response is needed after a denial"))
+    result = orchestrator.run_agent("What are my next five public holidays? Exclude weekly days off.",
+                                    USER, llm=model)
+    assert "Frappe denied access" in result.answer and "not for disclosure" not in result.answer
+    assert calls == [("Employee", ["holiday_list", "department", "company"], {"name": USER.employee_id})]
+    assert [(entry["kind"], entry["args"]) for entry in result.tool_log] == [
+        ("denied", {"include_weekly_off": False, "upcoming_count": 5}),
+    ]
+
+
+def test_shift_assignment_with_no_end_date_can_match_the_requested_day(monkeypatch):
+    from app.records import engine
+
+    client = FrappeClient(credentials=TOKEN)
+
+    def fetch(path, params):
+        assert path == "/api/resource/Shift%20Assignment"
+        assert ["employee", "=", USER.employee_id] in json.loads(params["filters"])
+        assert ["start_date", "<=", "2026-10-20"] in json.loads(params["filters"])
+        assert json.loads(params["or_filters"]) == [
+            ["end_date", ">=", "2026-10-20"], ["end_date", "is", "not set"],
+        ]
+        return {"data": [{"name": "SHIFT-1", "shift_type": "Day", "start_date": "2026-10-01"}]}
+
+    monkeypatch.setattr(client, "_get", fetch)
+    monkeypatch.setattr(client, "get_meta", lambda name: [{"name": name, "fields": []}])
+    monkeypatch.setattr(engine, "get_frappe_client", lambda: client)
+    result = run_tool("get_employee_records", {
+        "record_type": "shift_assignment", "scope": "self", "status": "Active",
+        "from_date": "2026-10-20", "to_date": "2026-10-20",
+    }, USER)
+    assert result["result"]["records"][0]["shift_type"] == "Day"
 
 
 def test_list_and_aggregate_forward_fixed_permission_checked_orm_parameters(monkeypatch):
@@ -197,7 +327,11 @@ def test_legacy_catalog_retains_its_tools():
     assert "query_records" not in names
 
 
-def test_chat_entry_point_uses_signed_in_context_and_indexed_tool(site_index, monkeypatch):
+@pytest.mark.parametrize(("question", "missed_tool"), [
+    ("Show my Leave Application", False),
+    ("pls lemme see approved leave aplications on my account", True),
+])
+def test_chat_entry_point_uses_signed_in_context_and_indexed_tool(site_index, monkeypatch, question, missed_tool):
     from starlette.requests import Request
     from app import main
     from app.config import settings
@@ -228,10 +362,17 @@ def test_chat_entry_point_uses_signed_in_context_and_indexed_tool(site_index, mo
     monkeypatch.setattr(FrappeClient, "_get", fetch)
 
     class Model:
+        attempts = 0
+
         def generate(self, system, messages, tools):
             assert "Example Ltd" in system and USER.user_id not in system
             assert "query_records" in {tool["name"] for tool in tools}
             if messages[-1].role == "user":
+                self.attempts += 1
+                if missed_tool and self.attempts == 1:
+                    return LLMResponse(text="I would query the leave applications.")
+                if missed_tool:
+                    assert "Call an available tool now" in system
                 return LLMResponse(tool_calls=[ToolCall("query_records", {
                     "doctype": "Leave Application", "fields": ["name", "status", "docstatus"], "limit": 1,
                     "filters": [{"field": "docstatus", "op": "=", "value": 1},
@@ -244,7 +385,7 @@ def test_chat_entry_point_uses_signed_in_context_and_indexed_tool(site_index, mo
 
     monkeypatch.setattr(agent, "get_llm", lambda: Model())
     request = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 12345)})
-    answer = main.chat(request, main.ChatRequest(message="Show my Leave Application"), USER, TOKEN)
+    answer = main.chat(request, main.ChatRequest(message=question), USER, TOKEN)
     assert answer.answer == "LEAVE-1 is approved."
     assert calls.count("/api/resource/Leave%20Application") == 2
 
@@ -273,6 +414,8 @@ def test_login_without_employee_uses_that_accounts_frappe_permissions(site_index
     def fetch(client, path, params=None):
         assert client.acts_as_user
         assert client.session.headers["Authorization"] == TOKEN.authorization
+        if path == "/api/method/hrms.api.get_current_user_info":
+            raise FrappeError(404, "unavailable on this site")
         if path == "/api/resource/User/reviewer%40example.com":
             return {"data": {"roles": [{"role": "HR User"}, {"role": "All"}]}}
         assert path == "/api/resource/Leave%20Application"

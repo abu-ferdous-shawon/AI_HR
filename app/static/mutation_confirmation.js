@@ -16,7 +16,7 @@ function display(value, field) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 }
 
-export function addConfirmation(parent, card, conversationId, endpoint, authHeaders) {
+export function addConfirmation(parent, card, conversationId, endpoint, authHeaders, onResult) {
   const messageList = parent.parentElement;
   const latest = latestCards.get(messageList);
   if (latest?.token === card.token) {
@@ -73,7 +73,9 @@ export function addConfirmation(parent, card, conversationId, endpoint, authHead
       status.textContent = res.ok ? data.answer : (
         typeof data.detail === 'string' ? data.detail : 'Could not verify the action. Check Frappe before trying again.'
       );
-      if (res.status === 429) confirm.disabled = discard.disabled = false;
+      if (res.ok) actions.remove();
+      else if (res.status === 429) confirm.disabled = discard.disabled = false;
+      onResult?.(res.status, data);
     } catch (error) {
       status.textContent = 'Connection lost. Check Frappe before making another proposal.';
     }

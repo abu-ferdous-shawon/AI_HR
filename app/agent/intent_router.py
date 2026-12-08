@@ -3,10 +3,11 @@ from dataclasses import dataclass
 from typing import Literal
 
 from app.core.language import detect_language
+from app.indexer.alias_resolver import resembles_word
 
 _INTENT_WORDS = re.compile(r"\b(apply (?:for )?(?:leave|pto)|take action|create|add|insert|update|edit|change|set|submit|cancel|delete|remove|approve|reject|amend|make)\b", re.I)
 _READ_QUALIFIER = re.compile(
-    r"^(?:please\s+)?(?:(?:can|could) you\s+)?(?:"
+    r"^(?:please\s+)?(?:(?:can|could|would) (?:you|u)\s+)?(?:"
     r"(?:how|where|when|what|who|why|is|are|list|show|find|which|count|explain|summarize|check|tell)\b)",
     re.I,
 )
@@ -46,6 +47,26 @@ _REPLIES = {
         "ফ্রাপে রেকর্ডটি পড়তে পারেনি। কিছুক্ষণ পর আবার চেষ্টা করুন।",
         "Frappe record ta porte pareni. Kichukhon por abar try korun.",
     ),
+    "photo_shown": (
+        "Your employee photo is shown below.",
+        "আপনার কর্মী প্রোফাইলের ছবি নিচে দেওয়া হয়েছে।",
+        "Apnar employee photo niche dekhano hoyeche.",
+    ),
+    "photo_missing": (
+        "There is no employee photo on record for you.",
+        "আপনার কর্মী প্রোফাইলে কোনো ছবি নেই।",
+        "Apnar employee record-e kono photo nei.",
+    ),
+    "photo_unavailable": (
+        "Frappe could not load your employee photo.",
+        "ফ্রাপে আপনার কর্মী প্রোফাইলের ছবি লোড করতে পারেনি।",
+        "Frappe apnar employee photo load korte pareni.",
+    ),
+    "date_required": (
+        "Which dates should I use? Enter the dates in YYYY-MM-DD format.",
+        "কোন তারিখগুলো ব্যবহার করব? YYYY-MM-DD ফরম্যাটে তারিখ দিন।",
+        "Kon tarikhgulo use korbo? YYYY-MM-DD format-e tarikh din.",
+    ),
 }
 
 
@@ -53,6 +74,17 @@ _REPLIES = {
 class Intent:
     kind: Literal["conversational", "erp_read", "erp_write"]
     reply: str | None = None
+
+
+def normalize_write_verb(question: str) -> str:
+    """Correct a probable opening action verb without changing field values."""
+    match = re.match(r"\s*(?:please\s+)?(?:(?:can|could|would) (?:you|u)\s+)?([a-z]+)\s+", question, re.I)
+    if not match or _INTENT_WORDS.search(match[1]):
+        return question
+    matches = [verb for verb in ("create", "update", "change") if resembles_word(match[1].casefold(), verb)]
+    if len(matches) != 1:
+        return question
+    return question[:match.start(1)] + matches[0] + question[match.end(1):]
 
 
 def localized(key: str, question: str) -> str:
@@ -69,7 +101,7 @@ def route_intent(question: str, *, has_image: bool = False) -> Intent:
         for key, phrases in _SHORTCUTS.items():
             if text in phrases:
                 return Intent("conversational", localized(key, question))
-    if _INTENT_WORDS.search(text) and not _READ_QUALIFIER.search(text) and not (
+    if _INTENT_WORDS.search(normalize_write_verb(text)) and not _READ_QUALIFIER.search(text) and not (
         _OUTPUT.search(text) or _REPORT_OUTPUT.search(text)
     ):
         return Intent("erp_write", localized("write", question))

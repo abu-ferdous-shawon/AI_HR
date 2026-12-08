@@ -15,6 +15,7 @@ def _fresh_limiters(monkeypatch):
     from app.core import gateway
     from app.core.ratelimit import RateLimiter
     monkeypatch.setattr(gateway, "chat_limiter", RateLimiter(1000))
+    monkeypatch.setattr(gateway, "form_limiter", RateLimiter(1000))
     monkeypatch.setattr(gateway, "auth_failures", RateLimiter(1000))
 
 

@@ -178,16 +178,20 @@ def index_status(site: SiteConfig) -> dict:
 
 
 @contextmanager
-def open_snapshot(site: SiteConfig, packs):
+def open_snapshot(site: SiteConfig, packs, *, require_embedding: bool = True):
     store = _store(site)
     with store.lock("snapshot"):
         active = store.active()
         manifest = _manifest(active, site)
-        if manifest["embedding"] != _embedding_key(site):
+        if require_embedding and not has_matching_embeddings(site, manifest):
             raise IndexError("Embedding configuration changed. Run sync_metadata.")
         if manifest.get("packs") != _pack_hash(packs):
             raise IndexError("Knowledge packs changed. Run sync_metadata before searching.")
         yield active, manifest
+
+
+def has_matching_embeddings(site: SiteConfig, manifest: dict) -> bool:
+    return manifest["embedding"] == _embedding_key(site)
 
 
 def search_metadata(site: SiteConfig, tier: str, query: str, limit: int,

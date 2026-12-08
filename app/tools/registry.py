@@ -118,7 +118,8 @@ def run_tool(name: str, args: dict | None, ctx: UserContext) -> dict:
         value = scrub(value, selected.allow)
         return _finish("ok", {"result": value})
     except AccessDenied as exc:
-        return _finish("denied", {"error": str(exc)})
+        upstream = exc.__cause__ if isinstance(exc.__cause__, FrappeError) else None
+        return _finish("denied", {"error": str(exc)}, upstream)
     except ToolInputError as exc:
         return _finish("invalid", {"error": str(exc)})
     except ValidationError as exc:
@@ -128,9 +129,9 @@ def run_tool(name: str, args: dict | None, ctx: UserContext) -> dict:
         ))
         return _finish("invalid", {"error": f"Invalid tool arguments. Check the input schema for: {fields or 'the request'}."})
     except FrappeError as exc:
+        if exc.status_code in (401, 403) or exc.error_type == "PermissionError":
+            return _finish("denied", {"error": "Frappe denied access to that record or report."}, exc)
         if selected.input_model is not None:
-            if exc.status_code in (401, 403) or exc.error_type == "PermissionError":
-                return _finish("denied", {"error": "Frappe denied access to that record or report."}, exc)
             if exc.status_code in (400, 404, 417, 422):
                 return _finish("invalid", {"error": "Frappe rejected the request. Check the record ID, fields, and filters."}, exc)
         log.warning("Frappe error in %s (HTTP %s)", name, exc.status_code)

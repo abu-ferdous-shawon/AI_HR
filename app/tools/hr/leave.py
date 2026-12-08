@@ -42,26 +42,29 @@ def fetch_leave_balance(ctx: UserContext) -> dict:
 def fetch_leave_history(ctx: UserContext, start: datetime.date, end: datetime.date,
                         status: str | None = None) -> dict:
     """This employee's leave applications that overlap the date range."""
+    requested_status = status.strip().lower() if status else None
+    filters = [
+        ["employee", "=", ctx.employee_id],
+        ["docstatus", "!=", 2],
+        ["from_date", "<=", end.isoformat()],
+        ["to_date", ">=", start.isoformat()],
+    ]
+    if requested_status in {"open", "approved", "rejected", "cancelled"}:
+        filters.append(["status", "=", requested_status.title()])
     rows = get_frappe_client().get_all(
-        "Leave Application", ["*"],
-        filters=[
-            ["employee", "=", ctx.employee_id],      # always the caller's own ID
-            ["docstatus", "!=", 2],                  # skip cancelled documents
-            ["from_date", "<=", end.isoformat()],
-            ["to_date", ">=", start.isoformat()],
-        ],
-        order_by="from_date asc", max_rows=MAX_APPLICATIONS,
+        "Leave Application", list(APPLICATION_FIELDS), filters=filters,
+        order_by="from_date asc", max_rows=MAX_APPLICATIONS + 1,
     )
 
     applications = []
-    for row in rows:
+    for row in rows[:MAX_APPLICATIONS]:
         item = {}
         for source, target in APPLICATION_FIELDS.items():
             value = row.get(source)
             if value in (None, ""):
                 continue
             item[target] = value.strip()[:200] if isinstance(value, str) else value
-        if status and str(item.get("status", "")).lower() != status.strip().lower():
+        if requested_status and str(item.get("status", "")).lower() != requested_status:
             continue
         applications.append(item)
 
@@ -72,7 +75,8 @@ def fetch_leave_history(ctx: UserContext, start: datetime.date, end: datetime.da
 
     return {"from_date": start.isoformat(), "to_date": end.isoformat(),
             "count": len(applications), "applications": applications,
-            "approved_days_by_leave_type": dict(approved_days)}
+            "approved_days_by_leave_type": dict(approved_days),
+            "truncated": len(rows) > MAX_APPLICATIONS}
 
 
 @tool(

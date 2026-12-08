@@ -24,6 +24,7 @@ CENT = Decimal("0.01")
 @dataclass
 class Query:
     filters: list
+    or_filters: list
     used: dict             # what the person is told was applied
     period: dict | None
     status: str | None
@@ -55,6 +56,7 @@ def _build_query(rt: RecordType, access: Access, from_date, to_date, status) -> 
         raise ToolInputError("from_date must not be after to_date.")
 
     filters: list = []
+    or_filters: list = []
     ignored: list[str] = []
     period = None
 
@@ -70,7 +72,11 @@ def _build_query(rt: RecordType, access: Access, from_date, to_date, status) -> 
                 if end:
                     filters.append([rt.date_field, "<=", _stamp(rt, end, True)])
                 if start:
-                    filters.append([rt.date_end_field, ">=", _stamp(rt, start, False)])
+                    condition = [rt.date_end_field, ">=", _stamp(rt, start, False)]
+                    if rt.open_ended_dates:
+                        or_filters.extend([condition, [rt.date_end_field, "is", "not set"]])
+                    else:
+                        filters.append(condition)
             else:
                 if start:
                     filters.append([rt.date_field, ">=", _stamp(rt, start, False)])
@@ -104,15 +110,16 @@ def _build_query(rt: RecordType, access: Access, from_date, to_date, status) -> 
             "record_state": [STATE_NAMES[s] for s in rt.docstatus] if rt.docstatus else "any"}
     if ignored:
         used["ignored"] = ignored
-    return Query(filters, used, period, canon)
+    return Query(filters, or_filters, used, period, canon)
 
 
-def _fetch(rt: RecordType, filters: list, max_rows: int) -> list[dict]:
+def _fetch(rt: RecordType, query: Query, max_rows: int) -> list[dict]:
     try:
-        return get_frappe_client().get_all(rt.doctype, ["*"], filters=filters,
-                                           order_by=rt.order_by, max_rows=max_rows)
+        options = {"or_filters": query.or_filters} if query.or_filters else {}
+        return get_frappe_client().get_all(rt.doctype, ["*"], filters=query.filters,
+                                           order_by=rt.order_by, max_rows=max_rows, **options)
     except FrappeError as exc:
-        if exc.status_code in (401, 403):      # the ERP refused: denied, not failed
+        if exc.status_code in (401, 403) or exc.error_type == "PermissionError":
             log.warning("The ERP refused access to %s: %s", rt.doctype, exc)
             raise AccessDenied(f"The HR system did not allow access to {rt.label.lower()}. "
                                "Please contact HR.") from exc
@@ -202,7 +209,7 @@ def fetch_records(ctx: UserContext, record_type, *, from_date=None, to_date=None
 
     requested = to_int(limit, "limit", 1, MAX_LIMIT_REQUEST)
     applied = min(requested or rt.default_limit, rt.max_limit)
-    rows = _unique(_fetch(rt, query.filters, applied + 1))      # one extra row shows "more exist"
+    rows = _unique(_fetch(rt, query, applied + 1))      # one extra row shows "more exist"
 
     result = _header(key, rt, access, query)
     result["limit"] = applied
@@ -297,7 +304,7 @@ def summarize_records(ctx: UserContext, record_type, *, aggregation=None, from_d
         raise ToolInputError("That field is unavailable for aggregation.")
 
     cap = prof.limits.max_rows
-    rows = _unique(_fetch(rt, query.filters, cap + 1))
+    rows = _unique(_fetch(rt, query, cap + 1))
     if len(rows) > cap:
         raise ToolInputError(f"There are too many {rt.label.lower()} to total ({cap} is the "
                              "limit). Please choose a shorter period.")

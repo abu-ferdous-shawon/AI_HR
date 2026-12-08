@@ -159,6 +159,272 @@ def test_create_uses_live_frappe_permissions_without_a_doctype_list(site, monkey
     assert site.writes == [("POST", "Custom Employee Request", None, {"description": "New"}, None)]
 
 
+@pytest.mark.parametrize("site", [["Purchase Order", "ToDo", "Custom Request"]], indirect=True)
+@pytest.mark.parametrize(("command", "doctype"), [
+    ("Create a purchase order\\", "Purchase Order"),
+    ("Create a ToDo.", "ToDo"),
+    ('Create DocType "Custom Request"', "Custom Request"),
+])
+def test_short_create_commands_open_the_form_without_the_model(site, monkeypatch, command, doctype):
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("Opening the form should skip model-based field suggestions")
+
+    monkeypatch.setattr(mutation_planner, "get_llm", unexpected_model)
+    response = main.chat(_request(), main.ChatRequest(message=command, guided_create=True), USER, CREDS)
+    assert response.form.doctype == doctype
+    assert response.confirmation is None and site.writes == []
+    follow_up = main.chat(
+        _request(), main.ChatRequest(message="use it\\", guided_create=True,
+                                     conversation_id=response.conversation_id), USER, CREDS,
+    )
+    assert follow_up.form.doctype == doctype and follow_up.conversation_id == response.conversation_id
+    assert site.writes == []
+
+
+def test_use_it_without_a_create_form_follows_normal_chat(site, monkeypatch):
+    from app.core.agent import AgentResult
+
+    monkeypatch.setattr(main, "run_agent", lambda *args, **kwargs: AgentResult("Normal conversation", []))
+    response = main.chat(_request(), main.ChatRequest(message="use it", guided_create=True), USER, CREDS)
+    assert response.answer == "Normal conversation" and response.form is None
+
+
+@pytest.mark.parametrize("site", [["Quotation"]], indirect=True)
+@pytest.mark.parametrize(("command", "operation", "name", "permission"), [
+    ("create qoutation\\", "create", None, "create"),
+    ("update qoutation\\", "update", None, "read"),
+    ("update qoutation SAL-QTN-2026-00001", "update", "SAL-QTN-2026-00001", "read"),
+])
+def test_guided_quotation_typo_checks_the_actual_doctype(site, monkeypatch, command, operation, name, permission):
+    checks = []
+
+    def allowed(doctype, action, name=None):
+        checks.append((doctype, action, name))
+        return doctype == "Quotation"
+
+    def unexpected_model():
+        pytest.fail("Resolving this typo should skip the model")
+
+    monkeypatch.setattr(site, "has_document_permission", allowed)
+    monkeypatch.setattr(mutation_planner, "get_llm", unexpected_model)
+    response = main.chat(_request(), main.ChatRequest(message=command, guided_forms=True), USER, CREDS)
+    assert (response.form.doctype, response.form.operation, response.form.name) == ("Quotation", operation, name)
+    assert checks == [("Quotation", permission, None)]
+    assert site.writes == []
+
+
+@pytest.mark.parametrize("site", [["Custom Request"]], indirect=True)
+def test_guided_create_respects_site_doctype_policy(site):
+    response = main.chat(_request(), main.ChatRequest(
+        message='Create DocType "User"', guided_create=True,
+    ), USER, CREDS)
+    assert response.form is None and response.confirmation is None
+    assert "unavailable" in response.answer and site.writes == []
+
+
+@pytest.mark.parametrize("site", [["Custom Request"]], indirect=True)
+def test_guided_custom_record_prefills_editable_fields_and_saves_only_after_confirmation(site, monkeypatch):
+    def get_meta(doctype):
+        return [{"name": doctype, "autoname": "prompt", "fields": [
+            {"fieldname": "description", "fieldtype": "Data", "reqd": 1},
+            {"fieldname": "server_only", "fieldtype": "Data", "read_only": 1},
+        ]}]
+
+    class Model:
+        def generate(self, prompt, messages, tools):
+            return LLMResponse(tool_calls=[ToolCall("propose_mutation", {
+                "operation": "create", "doctype": "Custom Request", "name": "Example",
+                "payload": {"description": "Office supplies", "server_only": "Do not use"},
+            })])
+
+    monkeypatch.setattr(site, "get_meta", get_meta)
+    monkeypatch.setattr(mutation_planner, "get_llm", lambda: Model())
+    response = main.chat(_request(), main.ChatRequest(
+        message='Create DocType "Custom Request" named "Example" with description "Office supplies"',
+        guided_create=True,
+    ), USER, CREDS)
+    assert response.form.doctype == "Custom Request"
+    assert response.form.name == "Example"
+    assert response.form.payload == {"description": "Office supplies"}
+    assert main.create_record_schema("Custom Request", USER, CREDS)["requires_name"]
+    assert response.confirmation is None
+
+    proposal = main.propose_record_creation(main.CreateRecordProposal(
+        doctype=response.form.doctype, name=response.form.name,
+        payload=response.form.payload, conversation_id=response.conversation_id,
+    ), USER, CREDS)
+    assert site.writes == []
+    decision = _decision(proposal["confirmation"], conversation_id=response.conversation_id)
+    assert main.confirm_change(decision, USER, CREDS).document_name == "NEW-1"
+    assert site.writes == [("POST", "Custom Request", None, {
+        "name": "Example", "description": "Office supplies",
+    }, None)]
+
+
+@pytest.mark.parametrize("site", [["Purchase Order"]], indirect=True)
+def test_create_form_scopes_link_choices_and_requires_confirmation(site, monkeypatch):
+    def link(name, target):
+        return {"fieldname": name, "fieldtype": "Link", "options": target, "reqd": 1}
+
+    monkeypatch.setattr(site, "get_meta", lambda _: [
+        {"name": "Purchase Order", "fields": [
+            link("supplier", "Supplier"), link("company", "Company"),
+            {"fieldname": "items", "fieldtype": "Table", "options": "Purchase Order Item", "reqd": 1},
+        ]},
+        {"name": "Purchase Order Item", "istable": 1, "fields": [
+            link("item_code", "Item"), link("warehouse", "Warehouse"),
+            {"fieldname": "qty", "fieldtype": "Float", "reqd": 1},
+        ]},
+        {"name": "Warehouse", "title_field": "warehouse_name"},
+    ])
+    records = {"Supplier": "Supplier 1", "Company": "ALibaba", "Item": "PHONE",
+               "Warehouse": "Stores - STK"}
+
+    def get_list(doctype, fields, filters, limit, **kwargs):
+        assert current_holder().credentials == CREDS
+        if limit == 1:
+            return [{"name": records[doctype]}] if filters["name"] == records[doctype] else []
+        assert doctype == "Warehouse"
+        assert filters == {"company": "ALibaba", "is_group": 0}
+        assert kwargs["or_filters"] == [["name", "like", "%Stores%"], ["warehouse_name", "like", "%Stores%"]]
+        return [{"name": records[doctype], "warehouse_name": "Stores"}]
+
+    monkeypatch.setattr(site, "get_list", get_list)
+    assert {field["fieldname"] for field in main.create_record_schema("Purchase Order", USER, CREDS)["fields"]} == {
+        "supplier", "company", "items",
+    }
+    with pytest.raises(HTTPException) as denied:
+        main.create_record_choices("Purchase Order", "items.warehouse", "Stores", "ALibaba", USER, None, 0)
+    assert denied.value.status_code == 403
+    assert main.create_record_choices("Purchase Order", "items.warehouse", "Stores", "ALibaba", USER, CREDS, 0) == {
+        "choices": [{"value": "Stores - STK", "label": "Stores"}],
+    }
+
+    payload = {"company": "ALibaba", "supplier": "Supplier 1",
+               "items": [{"item_code": "PHONE", "warehouse": "Stores-STK", "qty": 2}]}
+    conversation_id = "purchase_test"
+    with pytest.raises(HTTPException) as invalid:
+        main.propose_record_creation(main.CreateRecordProposal(doctype="Purchase Order", conversation_id=conversation_id,
+                                                               payload=payload), USER, CREDS)
+    assert invalid.value.status_code == 422 and "warehouse" in invalid.value.detail
+    payload["items"][0]["warehouse"] = "Stores - STK"
+    proposal = main.propose_record_creation(
+        main.CreateRecordProposal(doctype="Purchase Order", conversation_id=conversation_id, payload=payload), USER, CREDS,
+    )
+    assert site.writes == []
+    result = main.confirm_change(_decision(proposal["confirmation"], conversation_id=conversation_id), USER, CREDS)
+    assert result.document_name == "NEW-1"
+    assert site.writes == [("POST", "Purchase Order", None, payload, None)]
+
+
+@pytest.mark.parametrize("site", [["Quotation"]], indirect=True)
+def test_select_only_link_choices_work_for_review_and_confirmation(site, monkeypatch):
+    def get_meta(doctype):
+        if doctype == "Price List":
+            return [{"name": doctype}]
+        return [{"name": doctype, "fields": [
+            {"fieldname": "selling_price_list", "label": "Price List",
+             "fieldtype": "Link", "options": "Price List", "reqd": 1},
+        ]}]
+
+    def get_list(doctype, fields, filters, limit, **kwargs):
+        assert doctype == "Price List"
+        raise FrappeError(403, "Cannot read the Price List resource")
+
+    checks = []
+
+    def search_link(doctype, text, *, reference_doctype, fieldname, filters, start=0, limit=20):
+        assert current_holder().credentials == CREDS
+        assert (doctype, reference_doctype, fieldname) == ("Price List", "Quotation", "selling_price_list")
+        checks.append(filters)
+        return [{"value": "Standard Selling", "label": "Standard Selling"}]
+
+    monkeypatch.setattr(site, "get_meta", get_meta)
+    monkeypatch.setattr(site, "get_list", get_list)
+    monkeypatch.setattr(site, "search_link", search_link, raising=False)
+    choices = main.create_record_choices("Quotation", "selling_price_list", "Standard", None, USER, CREDS, 0)
+    assert choices == {"choices": [{"value": "Standard Selling", "label": "Standard Selling"}]}
+
+    request = main.CreateRecordProposal(doctype="Quotation", payload={"selling_price_list": "Hidden"})
+    with pytest.raises(HTTPException) as error:
+        main.propose_record_creation(request, USER, CREDS)
+    assert error.value.status_code == 422 and site.writes == []
+
+    body = request.model_copy(update={"payload": {"selling_price_list": "Standard Selling"}})
+    proposal = main.propose_record_creation(body, USER, CREDS)
+    assert site.writes == []
+    decision = _decision(proposal["confirmation"], conversation_id=proposal["conversation_id"])
+    assert main.confirm_change(decision, USER, CREDS).state == "executed"
+    assert checks == [{}, {"name": "Hidden"}, {"name": "Standard Selling"}, {"name": "Standard Selling"}]
+
+
+@pytest.mark.parametrize("site", [["Purchase Order"]], indirect=True)
+def test_guided_update_loads_draft_values_and_checks_the_reviewed_version(site, monkeypatch):
+    name = "PUR-ORD-2026-00001"
+    site.doc.update(name=name, supplier_confirmation="QA1", server_only="private", items=[])
+    monkeypatch.setattr(site, "get_meta", lambda doctype: [{"name": doctype, "fields": [
+        {"fieldname": "supplier_confirmation", "fieldtype": "Data"},
+        {"fieldname": "server_only", "fieldtype": "Data", "read_only": 1},
+        {"fieldname": "items", "fieldtype": "Table", "options": "Purchase Order Item"},
+    ]}])
+
+    class Model:
+        def generate(self, prompt, messages, tools):
+            return LLMResponse(tool_calls=[ToolCall("propose_mutation", {
+                "operation": "update", "doctype": "Purchase Order", "name": name,
+                "payload": {"supplier_confirmation": "QA2"},
+            })])
+
+    monkeypatch.setattr(mutation_planner, "get_llm", lambda: Model())
+    message = f'Update draft Purchase Order {name} and set the supplier confirmation to "QA2".\\'
+    response = main.chat(_request(), main.ChatRequest(message=message, guided_forms=True), USER, CREDS)
+    assert response.form.operation == "update" and response.form.name == name
+    assert response.form.payload == {"supplier_confirmation": "QA2"}
+    assert response.confirmation is None and site.writes == []
+
+    schema = main.create_record_schema("Purchase Order", USER, CREDS, "update", name)
+    assert schema["values"] == {"supplier_confirmation": "QA1"}
+    assert schema["modified"] == STAMP
+    body = main.CreateRecordProposal(doctype="Purchase Order", name=name, operation="update",
+                                     conversation_id=response.conversation_id, modified="stale",
+                                     payload=response.form.payload)
+    with pytest.raises(HTTPException) as conflict:
+        main.propose_record_creation(body, USER, CREDS)
+    assert conflict.value.status_code == 409 and site.writes == []
+
+    proposal = main.propose_record_creation(body.model_copy(update={"modified": STAMP}), USER, CREDS)
+    assert site.writes == []
+    card = proposal["confirmation"]
+    assert [(change.before, change.after) for change in card.changes] == [("QA1", "QA2")]
+    result = main.confirm_change(_decision(card, conversation_id=response.conversation_id), USER, CREDS)
+    assert result.state == "executed"
+    assert site.writes == [("PUT", "Purchase Order", name, {"supplier_confirmation": "QA2"}, STAMP)]
+
+    site.doc["docstatus"] = 1
+    with pytest.raises(HTTPException) as submitted:
+        main.create_record_schema("Purchase Order", USER, CREDS, "update", name)
+    assert submitted.value.status_code == 422 and "submitted" in submitted.value.detail
+
+
+@pytest.mark.parametrize("site", [["ToDo"]], indirect=True)
+def test_update_without_an_id_offers_drafts_without_the_model(site, monkeypatch):
+    def unexpected_model(*args, **kwargs):
+        pytest.fail("Opening the draft selector should skip the model")
+
+    def get_list(doctype, fields, filters, limit, **kwargs):
+        assert doctype == "ToDo" and filters == {"docstatus": 0}
+        assert kwargs["or_filters"] == [["name", "like", "%TODO%"]]
+        return [{"name": "TODO-1"}]
+
+    monkeypatch.setattr(mutation_planner, "get_llm", unexpected_model)
+    monkeypatch.setattr(site, "get_list", get_list)
+    response = main.chat(_request(), main.ChatRequest(message="Update a ToDo", guided_forms=True), USER, CREDS)
+    assert response.form.operation == "update" and response.form.name is None
+    assert main.update_record_choices("ToDo", "TODO", 0, USER, CREDS) == {
+        "choices": [{"value": "TODO-1", "label": "TODO-1"}],
+    }
+
+
 @pytest.mark.parametrize("site", [[]], indirect=True)
 @pytest.mark.parametrize("allowed", [True, False])
 def test_update_my_phone_uses_the_linked_employee_and_frappe_permission(site, monkeypatch, allowed):
@@ -197,7 +463,8 @@ def test_indexed_update_checks_the_signed_in_users_record_permission(site, monke
     (tmp_path / "alias_map.json").write_text("{}", encoding="utf-8")
 
     @contextmanager
-    def snapshot(_site, _packs):
+    def snapshot(_site, _packs, *, require_embedding):
+        assert not require_embedding
         yield tmp_path, {"schemas": {"Custom Request": {}}}
 
     monkeypatch.setattr(mutation_planner, "open_snapshot", snapshot)
@@ -223,7 +490,7 @@ def test_indexed_update_checks_the_signed_in_users_record_permission(site, monke
 @pytest.mark.parametrize("site", [[]], indirect=True)
 def test_unclear_write_suggests_similar_doctypes_and_relevant_fields(site, monkeypatch, tmp_path):
     monkeypatch.setattr(mutation_planner, "open_snapshot",
-                        lambda *args: nullcontext((tmp_path, {"schemas": {}})))
+                        lambda *args, **kwargs: nullcontext((tmp_path, {"schemas": {}})))
     (tmp_path / "alias_map.json").write_text("{}", encoding="utf-8")
 
     def search(config, tier, query, limit):
@@ -250,6 +517,146 @@ def test_unclear_write_suggests_similar_doctypes_and_relevant_fields(site, monke
     assert "**ToDo** (priority," in response.answer and "**Task** (priority," in response.answer
     assert all(name not in response.answer for name in ("Private Record", "User", "Unrelated Record", "api_secret"))
     assert site.writes == []
+
+
+@pytest.mark.parametrize("site", [[]], indirect=True)
+@pytest.mark.parametrize(("question", "doctype", "operation", "name", "payload"), [
+    ('Create a Task named "QA team handoff" in project TEST-PROJ, with priority High.',
+     "Task", "create", None, {"subject": "QA team handoff", "project": "TEST-PROJ", "priority": "High"}),
+    ("Update Task TASK-1 and change the priority to High.",
+     "Task", "update", "TASK-1", {"priority": "High"}),
+    ("can u upadte task tpye TASK-1, description should say After",
+     "Task Type", "update", "TASK-1", {"description": "After"}),
+    ('Create a Job Applicant named "QA Applicant" with email qa@example.com, job opening TEST-JOB, and status Open.',
+     "Job Applicant", "create", None, {"applicant_name": "QA Applicant", "email_id": "qa@example.com",
+                                     "job_title": "TEST-JOB", "status": "Open"}),
+    ("Update Job Applicant JOB-1 to Shortlisted.",
+     "Job Applicant", "update", "JOB-1", {"status": "Shortlisted"}),
+])
+def test_erp_writes_use_the_requested_doctype_with_linked_records(
+    site, monkeypatch, tmp_path, question, doctype, operation, name, payload,
+):
+    catalog = {"schemas": dict.fromkeys(("Task", "Task Type", "Project", "Job Applicant", "Job Opening"))}
+    aliases = {name.lower(): [name] for name in catalog["schemas"]}
+    (tmp_path / "alias_map.json").write_text(json.dumps(aliases), encoding="utf-8")
+
+    def snapshot(*args, require_embedding):
+        assert not require_embedding
+        return nullcontext((tmp_path, catalog))
+
+    monkeypatch.setattr(mutation_planner, "open_snapshot", snapshot)
+    monkeypatch.setattr(site, "get_meta", lambda target: [{
+        "name": target,
+        "fields": [{"fieldname": key, "fieldtype": "Data"} for key in payload],
+    }])
+    site.doc["name"] = name
+
+    def plan(system, messages, tools):
+        assert f"{operation} proposal for {doctype}" in system
+        assert [t["name"] for t in tools] == ["propose_mutation"]
+        requested = {key: value for key, value in payload.items()}
+        if "email_id" in requested:
+            assert "qa@example.com" not in messages[0].text
+            requested["email_id"] = messages[0].text.split("with email ", 1)[1].split(",", 1)[0]
+        return LLMResponse(tool_calls=[ToolCall("propose_mutation", {
+            "doctype": doctype, "operation": operation, "name": name, "payload": requested,
+        })])
+
+    monkeypatch.setattr(mutation_planner, "get_llm", lambda: SimpleNamespace(generate=plan))
+    response = main.chat(_request(), main.ChatRequest(message=question), USER, CREDS)
+    card = response.confirmation
+    assert card is not None and card.doctype == doctype and card.operation == operation
+    assert {change.field: change.after for change in card.changes} == payload
+    assert site.writes == []
+    decision = _decision(card, conversation_id=response.conversation_id)
+    assert main.confirm_change(decision, USER, CREDS).state == "executed"
+    assert site.writes[0][1:4] == (doctype, name, payload)
+
+
+@pytest.mark.parametrize("site", [["Task Type"]], indirect=True)
+def test_named_task_type_requires_a_real_label_and_keeps_the_proposal_context(site, monkeypatch):
+    monkeypatch.setattr(site, "get_meta", lambda target: [{
+        "name": target, "autoname": "Prompt",
+        "fields": [{"fieldname": "description", "fieldtype": "Small Text"}],
+    }])
+    calls = []
+
+    def plan(system, messages, tools):
+        calls.append(messages[0].text)
+        assert "user-chosen name" in system
+        return LLMResponse(tool_calls=[ToolCall("propose_mutation", {
+            "doctype": "Task Type", "operation": "create", "name": "Test",
+            "payload": {"description": "Test"},
+        })])
+
+    monkeypatch.setattr(mutation_planner, "get_llm", lambda: SimpleNamespace(generate=plan))
+    text = 'Create a Task Type named "QA \\<RUN> team handoff" with "Test" as description.'
+    invalid = main.chat(_request(), main.ChatRequest(message=text), USER, CREDS)
+    assert "Replace <RUN>" in invalid.answer and invalid.confirmation is None
+    follow_up = main.ChatRequest(message="didnt understand", conversation_id=invalid.conversation_id)
+    explained = main.chat(_request(), follow_up, USER, CREDS)
+    assert "placeholder" in explained.answer and explained.confirmation is None
+    assert calls == [] and site.writes == []
+
+    name = "QA 001 team handoff"
+    valid = main.ChatRequest(
+        message=f'Create a Task Type named "{name}" with "Test" as description.',
+        conversation_id=invalid.conversation_id,
+    )
+    prepared = main.chat(_request(), valid, USER, CREDS)
+    card = prepared.confirmation
+    assert card is not None and card.document_name == name
+    assert {change.field: change.after for change in card.changes} == {"name": name, "description": "Test"}
+    assert site.writes == []
+    assert main.confirm_change(_decision(card, conversation_id=invalid.conversation_id), USER, CREDS).state == "executed"
+    assert site.writes == [("POST", "Task Type", None, {"name": name, "description": "Test"}, None)]
+
+
+@pytest.mark.parametrize("site", [["Task", "Task Type"]], indirect=True)
+@pytest.mark.parametrize(("read_question", "update_question", "should_propose"), [
+    ("List all Task Type records I can read. Show the name and description.",
+     'Update the description of QA 001 team handoff to "Update"', True),
+    ("List Task and Task Type records.",
+     'Update the description of QA 001 team handoff to "Update"', False),
+    ("List Task Type records.", 'Update its description to "Update"', False),
+])
+def test_update_follow_up_uses_an_unambiguous_read_doctype_and_current_id(
+    site, monkeypatch, read_question, update_question, should_propose,
+):
+    from app.core.agent import AgentResult
+    from app.core.llm.base import Message
+
+    name = "QA 001 team handoff"
+    site.doc["name"] = name
+    original_run = main.run_agent
+
+    def run(question, *args, **kwargs):
+        if question == read_question:
+            return AgentResult("Showing records.", [Message("user", question)])
+        return original_run(question, *args, **kwargs)
+
+    def plan(system, messages, tools):
+        assert "update proposal for Task Type" in system
+        assert [message.text for message in messages] == [update_question]
+        return LLMResponse(tool_calls=[ToolCall("propose_mutation", {
+            "doctype": "Task Type", "operation": "update", "name": name,
+            "payload": {"description": "Update"},
+        })])
+
+    monkeypatch.setattr(main, "run_agent", run)
+    monkeypatch.setattr(mutation_planner, "get_llm", lambda: SimpleNamespace(generate=plan))
+    read = main.chat(_request(), main.ChatRequest(message=read_question), USER, CREDS)
+    follow_up = main.ChatRequest(message=update_question, conversation_id=read.conversation_id)
+    update = main.chat(_request(), follow_up, USER, CREDS)
+    assert site.writes == []
+    if should_propose:
+        assert update.confirmation is not None
+        assert (update.confirmation.doctype, update.confirmation.document_name) == ("Task Type", name)
+        decision = _decision(update.confirmation, conversation_id=read.conversation_id)
+        assert main.confirm_change(decision, USER, CREDS).state == "executed"
+        assert site.writes == [("PUT", "Task Type", name, {"description": "Update"}, STAMP)]
+    else:
+        assert update.confirmation is None
 
 
 @pytest.mark.parametrize(("site", "doctype"), [

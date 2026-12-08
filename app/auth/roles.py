@@ -48,6 +48,23 @@ def _real(names: list[str]) -> list[str]:
     return out
 
 
+def _session_roles(client, login: str, access: AccessConfig) -> tuple[list[str], list[str]]:
+    """Read effective roles from HRMS using the caller's authenticated session."""
+    notes = []
+    try:
+        user = client.call_method("hrms.api.get_current_user_info")
+    except FrappeError as exc:
+        notes.append(f"current user info: unavailable ({exc.status_code})")
+    else:
+        if isinstance(user, dict) and isinstance(user.get("name"), str) and norm(user["name"]) == norm(login):
+            roles = _real(_names(user.get("roles"), access.role_name_field))
+            if roles:
+                return roles, ["current user info: ok"]
+        notes.append("current user info: no verified roles returned")
+    roles, fallback_notes = _read_roles(client, login, access)
+    return roles, notes + fallback_notes
+
+
 def _read_roles(client, login: str, access: AccessConfig) -> tuple[list[str], list[str]]:
     """Try each way of asking the ERP for a person's roles. Returns (roles, notes).
 
@@ -87,7 +104,7 @@ def resolve_login_roles(user_id: str, credentials: Credentials) -> RoleResult:
     access = get_profile().access
     client = _session_client(credentials)
     try:
-        roles, notes = _read_roles(client, user_id, access)
+        roles, notes = _session_roles(client, user_id, access)
     finally:
         client.session.close()
     if roles:
@@ -97,8 +114,10 @@ def resolve_login_roles(user_id: str, credentials: Credentials) -> RoleResult:
 
 
 def _employee_facts(employee_id: str, cfg: EmployeeConfig) -> dict:
-    rows = get_service_client().get_list(cfg.doctype, ["*"],
-                                         filters={"name": employee_id}, limit=1)
+    rows = get_service_client().get_list(
+        cfg.doctype, [cfg.user_field, cfg.designation_field, cfg.department_field],
+        filters={"name": employee_id}, limit=1,
+    )
     row = rows[0] if rows else {}
     return {"login": row.get(cfg.user_field) or None,
             "designation": row.get(cfg.designation_field),
@@ -112,7 +131,8 @@ def _matches(rule: RoleRule, employee_id, login, designation, department) -> boo
             or has(rule.designations, designation) or has(rule.departments, department))
 
 @for_purpose("roles")
-def _resolve(employee_id: str, credentials: Credentials | None, profile: Profile) -> RoleResult:
+def _resolve(employee_id: str, credentials: Credentials | None, profile: Profile,
+             verified_login: str | None = None) -> RoleResult:
     access, cfg = profile.access, profile.employee
     notes: list[str] = []
     try:
@@ -120,12 +140,12 @@ def _resolve(employee_id: str, credentials: Credentials | None, profile: Profile
     except FrappeError as exc:
         notes.append(f"employee lookup failed ({exc.status_code})")
         facts = {"login": None, "designation": None, "department": None}
-    login = facts["login"]
+    login = verified_login or facts["login"]
 
     if login and credentials is not None:
         client = _session_client(credentials)
         try:
-            roles, found = _read_roles(client, login, access)
+            roles, found = _session_roles(client, login, access)
         finally:
             client.session.close()
         notes += [f"session: {n}" for n in found]
@@ -159,9 +179,9 @@ def clear_role_cache() -> None:
 
 
 def resolve_roles(employee_id: str, credentials: Credentials | None = None, *,
-                  profile: Profile | None = None) -> RoleResult:
+                  profile: Profile | None = None, verified_login: str | None = None) -> RoleResult:
     """A person's roles, from the first source that can tell: session, key, mapping."""
-    cache_key = f"{current_site().name}:{employee_id}"
+    cache_key = f"{current_site().name}:{employee_id}:{verified_login or ''}"
     ttl = settings.role_cache_seconds
     if ttl > 0:
         with _lock:
@@ -169,7 +189,7 @@ def resolve_roles(employee_id: str, credentials: Credentials | None = None, *,
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
 
-    result = _resolve(employee_id, credentials, profile or get_profile())
+    result = _resolve(employee_id, credentials, profile or get_profile(), verified_login)
     if ttl > 0:
         with _lock:
             _cache[cache_key] = (time.monotonic(), result)

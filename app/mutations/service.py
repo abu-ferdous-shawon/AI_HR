@@ -62,6 +62,20 @@ def _flag(value) -> bool:
     return value in (1, "1", True)
 
 
+def requires_create_name(meta: dict) -> bool:
+    return str(meta.get("autoname") or "").strip().casefold() == "prompt"
+
+
+def validate_create_name(name: str | None, doctype: str) -> None:
+    if name is None:
+        raise MutationFailure(422, f"What name should I use for the new {doctype}?")
+    if "<RUN>" in name:
+        raise MutationFailure(422, "Replace <RUN> with a test label such as 001 and resend the create request.")
+    if (name in (".", "..", doctype) or name.startswith(f"New {doctype}")
+            or any(c in "<>/\\" or ord(c) < 32 for c in name)):
+        raise MutationFailure(422, f"Enter a valid name for {doctype} without angle brackets, slashes, or control characters.")
+
+
 def _empty(value) -> bool:
     return value is None or value == "" or value == []
 
@@ -102,7 +116,8 @@ def _editable(field: dict, doctype: str, *, creating: bool) -> bool:
             and not any(_flag(field.get(key)) for key in ("hidden", "read_only", "is_virtual")))
 
 
-def describe_mutation_fields(doctype: str, operation: Operation, types: dict[str, dict]) -> list[dict]:
+def describe_mutation_fields(doctype: str, operation: Operation, types: dict[str, dict], *,
+                             for_form: bool = False) -> list[dict]:
     if operation not in ("create", "update"):
         return []
 
@@ -117,18 +132,39 @@ def describe_mutation_fields(doctype: str, operation: Operation, types: dict[str
                     and _empty(spec.get("default"))}
             options = spec.get("options") or ""
             if kind in {"Select", "Link"}:
-                item["options"] = options[:800]
+                item["options"] = options if for_form else options[:800]
+            if for_form:
+                item["required"] = _flag(spec.get("reqd"))
+                if kind in {"Table", "Table MultiSelect"}:
+                    item["options"] = options
+                default = spec.get("default")
+                if isinstance(default, (str, int, float)) and default != "":
+                    item["default"] = default
             if kind in {"Table", "Table MultiSelect"}:
                 if not include_children or not _flag(types.get(options, {}).get("istable")):
                     continue
                 item["child_fields"] = describe(options, False)
             fields.append(item)
-        return sorted(fields, key=lambda item: not item["required_without_default"])[:40]
+        fields.sort(key=lambda item: not item["required_without_default"])
+        return fields if for_form else fields[:40]
 
     return describe(doctype, True)
 
 
-def _value(spec: dict, value, client: FrappeClient):
+def _link_exists(client: FrappeClient, doctype: str, fieldname: str, target: str, value: str) -> bool:
+    try:
+        return any(row.get("name") == value for row in client.get_list(
+            target, ["name"], filters={"name": value}, limit=1,
+        ))
+    except FrappeError as exc:
+        if exc.status_code != 403 and exc.error_type != "PermissionError":
+            raise
+    return any(row["value"] == value for row in client.search_link(
+        target, value, reference_doctype=doctype, fieldname=fieldname, filters={"name": value}, limit=1,
+    ))
+
+
+def _value(spec: dict, value, client: FrappeClient, doctype: str):
     kind, name = spec["fieldtype"], spec["fieldname"]
     if value is None or (isinstance(value, str) and not value.strip()):
         if _flag(spec.get("reqd")):
@@ -139,9 +175,7 @@ def _value(spec: dict, value, client: FrappeClient):
             raise MutationFailure(422, f"Choose an available option for {name}.")
         if kind == "Link":
             target = spec.get("options")
-            if not target or not any(row.get("name") == value for row in client.get_list(
-                target, ["name"], filters={"name": value}, limit=1,
-            )):
+            if not target or not _link_exists(client, doctype, name, target, value):
                 raise MutationFailure(422, f"Choose an existing link you can access for {name}.")
         return escape(value) if kind == "Text Editor" else value
     if kind in _TEMPORAL and isinstance(value, str):
@@ -177,7 +211,7 @@ def _payload(client: FrappeClient, doctype: str, raw: dict, types: dict[str, dic
     for name, value in raw.items():
         spec = allowed[name]
         if spec["fieldtype"] not in {"Table", "Table MultiSelect"}:
-            result[name] = _value(spec, value, client)
+            result[name] = _value(spec, value, client, doctype)
             continue
         target = spec.get("options")
         if (not children or not _flag(types.get(target, {}).get("istable"))
@@ -190,7 +224,7 @@ def _payload(client: FrappeClient, doctype: str, raw: dict, types: dict[str, dic
     return result
 
 
-def _existing(client: FrappeClient, user: UserContext, request: MutationRequest) -> dict:
+def load_mutation_record(client: FrappeClient, user: UserContext, request: MutationRequest) -> dict:
     name = request.name
     if name is None or name in {".", ".."} or "/" in name or "\\" in name:
         raise MutationFailure(422, "Provide the exact Frappe record ID.")
@@ -204,6 +238,10 @@ def _existing(client: FrappeClient, user: UserContext, request: MutationRequest)
         raise MutationFailure(403, "This chat tool is limited to your own record.")
     status = doc.get("docstatus")
     if request.operation in ("update", "submit") and status not in (0, "0"):
+        if status in (1, "1"):
+            raise MutationFailure(422, "This record is submitted. Choose a draft record for this operation.")
+        if status in (2, "2"):
+            raise MutationFailure(422, "This record is cancelled. Choose a draft record for this operation.")
         raise MutationFailure(422, "Choose a draft record for this operation.")
     if request.operation == "cancel" and status not in (1, "1"):
         raise MutationFailure(422, "Choose a submitted record to cancel.")
@@ -220,11 +258,13 @@ def prepare_mutation(client: FrappeClient, user: UserContext, request: MutationR
     if types is None:
         types = load_mutation_schema(client, request.doctype, request.operation)
     if request.operation == "create":
-        if request.name is not None:
+        if requires_create_name(types[request.doctype]):
+            validate_create_name(request.name, request.doctype)
+        elif request.name is not None:
             raise MutationFailure(422, "Frappe assigns the ID of the new record.")
         doc = {}
     else:
-        doc = _existing(client, user, request)
+        doc = load_mutation_record(client, user, request)
     if request.operation not in ("create", "update") and request.payload:
         raise MutationFailure(422, "This operation only needs a record ID.")
     raw = dict(request.payload)
@@ -239,6 +279,8 @@ def prepare_mutation(client: FrappeClient, user: UserContext, request: MutationR
         if request.operation == "update" and not raw:
             raise MutationFailure(422, "Specify at least one field to update.")
         payload = _payload(client, request.doctype, raw, types, creating=request.operation == "create")
+        if request.operation == "create" and request.name is not None:
+            payload = {"name": request.name, **payload}
     else:
         payload = {}
     if request.operation in ("submit", "cancel"):

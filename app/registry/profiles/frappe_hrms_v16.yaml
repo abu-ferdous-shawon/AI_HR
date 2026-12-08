@@ -348,6 +348,7 @@ record_types:
     employee_field: employee
     date_field: start_date
     date_end_field: end_date
+    open_ended_dates: true
     status_field: status
     status_values: [Active, Inactive]
     docstatus: [1]

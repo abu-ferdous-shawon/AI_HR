@@ -7,6 +7,7 @@ from app.config import settings
 from app.core.ratelimit import RateLimiter
 
 chat_limiter = RateLimiter(settings.rate_limit_chat_per_minute)
+form_limiter = RateLimiter(120)
 auth_failures = RateLimiter(settings.rate_limit_auth_fail_per_minute)
 
 LOCAL = ("127.0.0.1", "::1")

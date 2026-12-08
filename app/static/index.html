@@ -133,6 +133,21 @@
     return format;
   }).catch(() => null);
   const replyRenderer = chatUi.then(format => format?.renderReply);
+  let createRecordUi;
+  let formLoadAttempts = 0;
+  function loadCreateRecordUi() {
+    if (!createRecordUi) {
+      const retry = formLoadAttempts++ ? '?retry=' + Date.now() : '';
+      createRecordUi = import('/create_record_form.js' + retry).then(ui => {
+        ui.installFormStyles(document.head);
+        return ui;
+      }).catch(() => {
+        createRecordUi = null;
+        return null;
+      });
+    }
+    return createRecordUi;
+  }
   const welcome = chatUi.then(format => format?.createWelcome({
     messages: msgs, hint, endpoint: '/chat/welcome', headers: authHeaders, onSessionEnd: sessionEnded,
   }));
@@ -238,6 +253,15 @@
     $('debugWrap').hidden = devMode || !token();
   }
 
+  function openCreateRecord(ui, draft) {
+    ui.openCreateRecordForm({
+      draft, messages: msgs, base: '', headers: authHeaders,
+      addMessage: () => addMsg('bot', ''),
+      scroll: () => { msgs.scrollTop = msgs.scrollHeight; },
+      getConversation: () => convId, setConversation: id => { convId = id; },
+    });
+  }
+
   function setBusy(on) {
     busy = on; sendBtn.disabled = on || !!voiceInput?.active; input.disabled = on; $('attach').disabled = on;
     voiceInput?.setChatBusy(on);
@@ -311,13 +335,15 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...auth },
         body: JSON.stringify({
-          message: text, conversation_id: convId, debug,
+          message: text, conversation_id: convId, guided_forms: true, debug,
           images: sending.map(i => ({ mime_type: i.mime_type, data: i.data })),
         }),
       });
       let data = {};
       try { data = await res.json(); } catch (e) {}
       const render = res.ok ? await replyRenderer : null;
+      const wantsCreateForm = res.ok && typeof data.form?.doctype === 'string';
+      const formUi = wantsCreateForm ? await loadCreateRecordUi() : null;
       typing.remove();
       const currentAuth = authHeaders();
       if (chatVersion !== version || currentAuth.Authorization !== auth.Authorization
@@ -328,6 +354,16 @@
 
       if (res.ok) {
         convId = data.conversation_id;
+        if (formUi) {
+          setBusy(false);
+          openCreateRecord(formUi, data.form);
+          return;
+        }
+        if (wantsCreateForm) {
+          addMsg('error', 'The create form could not load. Send “open the form” to retry.');
+          setBusy(false);
+          return;
+        }
         const answer = data.answer || '';
         const div = addMsg('bot', render ? render(answer) : answer);
         if (data.confirmation) {

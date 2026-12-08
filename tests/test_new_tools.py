@@ -28,6 +28,24 @@ def test_holidays_hide_weekly_offs_and_respect_the_range(monkeypatch):
     assert len(both["holidays"]) == 2
 
 
+def test_upcoming_holidays_exclude_past_days_and_weekly_offs(monkeypatch):
+    today = datetime.date.today()
+
+    class Calendar(FakeHolidays):
+        def get_doc(self, doctype, name):
+            return {"holidays": [
+                {"holiday_date": (today + datetime.timedelta(days=offset)).isoformat(),
+                 "description": f"Day {offset}", "weekly_off": offset == 1}
+                for offset in range(-1, 8)
+            ]}
+
+    monkeypatch.setattr(holidays, "get_frappe_client", Calendar)
+    result = run_tool("get_holidays", {"upcoming_count": 5, "include_weekly_off": False}, CTX)["result"]
+    assert [row["holiday"] for row in result["holidays"]] == [
+        "Day 0", "Day 2", "Day 3", "Day 4", "Day 5",
+    ]
+
+
 class FakeLeave:
     filters = None
 

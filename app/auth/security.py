@@ -33,7 +33,8 @@ class UserContext:
 def build_context(user_id: str, employee_id: str,
                   credentials: Credentials | None = None, *, display_name: str | None = None) -> UserContext:
     """A context for a known employee, with their roles looked up."""
-    found = resolve_roles(employee_id, credentials)
+    found = (resolve_roles(employee_id, credentials, verified_login=user_id)
+             if credentials is not None else resolve_roles(employee_id))
     return UserContext(user_id=user_id, employee_id=employee_id,
                        roles=found.roles, role_source=found.source,
                        display_name=display_name.strip() if isinstance(display_name, str) else "")

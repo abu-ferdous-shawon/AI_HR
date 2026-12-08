@@ -1,6 +1,7 @@
 """Build deterministic DocType lookups from live schema and selected pack vocabulary."""
 import re
 from collections import defaultdict
+from difflib import SequenceMatcher
 
 from app.knowledge_packs.loader import KnowledgePack, VocabularyEntry
 
@@ -9,6 +10,55 @@ IRREGULAR = {"person": "people", "entry": "entries"}
 
 def normalize(phrase: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", phrase.casefold()))
+
+
+def resembles_word(actual: str, expected: str) -> bool:
+    return (min(len(actual), len(expected)) >= 4
+            and abs(len(actual) - len(expected)) <= 1
+            and SequenceMatcher(None, actual, expected, autojunk=False).ratio() >= 0.75)
+
+
+def transposed_aliases(text: str, aliases, *, prefix_only: bool = False) -> list[str]:
+    """Match catalog words with one pair of adjacent letters swapped."""
+    words = text.split()
+    matches = {}
+    for word in words[:1] if prefix_only else words:
+        if len(word) < 5 or not word.isalpha() or word in aliases:
+            continue
+        for index in range(len(word) - 1):
+            candidate = word[:index] + word[index + 1] + word[index] + word[index + 2:]
+            if candidate in aliases:
+                matches[candidate] = None
+    return list(matches)
+
+
+def fuzzy_aliases(text: str, aliases, *, prefix_only: bool = False) -> list[str]:
+    """Find multiword catalog aliases with one misspelled token and an exact anchor."""
+    words = text.split()
+    vocabulary = set(words)
+    hits = []
+    for alias in aliases:
+        parts = alias.split()
+        if len(parts) < 2 or len(parts) > len(words) or not vocabulary.intersection(parts):
+            continue
+        starts = (0,) if prefix_only else range(len(words) - len(parts) + 1)
+        for start in starts:
+            pairs = list(zip(words[start:start + len(parts)], parts))
+            differences = [(actual, expected) for actual, expected in pairs if actual != expected]
+            if len(differences) == 1 and resembles_word(*differences[0]):
+                hits.append(alias)
+                break
+    return hits
+
+
+def named_targets(text: str, aliases: dict[str, list[str]]) -> list[str]:
+    padded = f" {text} "
+    keys = [key for key in aliases if key == text or len(key) >= 3 and f" {key} " in padded]
+    if not keys:
+        return []
+    pattern = "|".join(map(re.escape, sorted(keys, key=lambda key: (-len(key), key))))
+    return list(dict.fromkeys(target for match in re.finditer(rf"\b(?:{pattern})\b", text)
+                              for target in aliases[match[0]]))
 
 
 def _plural(phrase: str) -> str:

@@ -119,6 +119,7 @@ class RecordType(Strict):
 
     date_field: str | None = None
     date_end_field: str | None = None      # with date_field: records overlapping the period
+    open_ended_dates: bool = False
     date_is_datetime: bool = False
     status_field: str | None = None
     status_values: list[str] = Field(default_factory=list)
@@ -198,6 +199,8 @@ class RecordType(Strict):
                 "child table of this record type (add it under child_tables)")
         if self.date_end_field and not self.date_field:
             problems.append("date_end_field needs date_field")
+        if self.open_ended_dates and not self.date_end_field:
+            problems.append("open_ended_dates needs date_end_field")
         if self.status_values and not self.status_field:
             problems.append("status_values needs status_field")
         if self.status_field and not self.status_values:

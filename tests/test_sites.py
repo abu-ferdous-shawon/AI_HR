@@ -151,7 +151,7 @@ def test_the_role_cache_is_kept_apart_per_site(two_sites, monkeypatch):
     calls = []
     monkeypatch.setattr(roles.settings, "role_cache_seconds", 60)
     monkeypatch.setattr(roles, "_resolve",
-                        lambda emp, creds, prof: calls.append(emp) or RoleResult(("X",), "key"))
+                        lambda emp, creds, prof, login: calls.append(emp) or RoleResult(("X",), "key"))
     roles.clear_role_cache()
     try:
         with sites.use_site("alpha"):

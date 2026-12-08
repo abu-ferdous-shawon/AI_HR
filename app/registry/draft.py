@@ -89,6 +89,8 @@ def plan_type(key: str, rt: RecordType, report: TypeReport,
     elif _names(report, "date_end_field"):
         overlay["date_end_field"] = None
         notes.append("removed the end-date field (it does not exist)")
+    if "date_end_field" in overlay and rt.open_ended_dates:
+        overlay["open_ended_dates"] = False
 
     if _names(report, "status_field"):
         overlay["status_field"], overlay["status_values"] = None, []
