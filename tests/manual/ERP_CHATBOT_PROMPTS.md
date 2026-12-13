@@ -7,6 +7,57 @@
 - For each **Create** or **Update**, inspect the confirmation card, verify Desk still shows the previous state, click the relevant **Confirm** button, then read the saved record in Desk. Use the returned ID in follow-up prompts. Updates target editable fields on draft records. For a denied case, verify there is no actionable card and no saved change.
 - If chat asks for a required value, supply the fixture value and continue. If a site setting bars the DocType, an app is absent, or the role lacks the positive-case permission, record **Blocked** for that positive case. If denial is the expected outcome, record **Pass** when it happens. Use **Pass**, **Fail**, or **Blocked** and keep the returned ID or comparison result.
 
+## Office HRM role and permission test plan
+
+### Set up test accounts and records
+
+1. Use a test Frappe site with the Desk chatbot running in `user_session` mode and development mode off. Use a separate browser profile or isolated session for each account.
+2. In **Role Permission Manager**, inventory the installed HR and Payroll DocTypes and each role that has access. Record Select, Read, Create, Write, Submit, Cancel, Delete, Amend, Report, Export, Import, Print, Email, and Share wherever shown. Include permission levels, **If Owner**, User Permissions for company, department and employee, shared records, and report and workflow roles. Include custom roles and workflows. Test each role by itself first, then test the combinations your office actually assigns.
+3. In Company A, create a regular employee, their manager, a second employee outside that manager's team, and an indirect report. Set **Reports To** accurately. Put another employee in Company B. Link the active Employee records to distinct user accounts. Prepare separate HR User, HR Manager, payroll, approver, read-only auditor, and System Manager accounts as needed. Add a signed-in user without an active Employee link.
+4. Start with a leave type and allocation, two leave applications, submitted attendance, check-in and check-out punches, a shift assignment, a holiday list, and one submitted salary slip per company. Add a draft Expense Claim and a Job Opening. Give one restricted field and one restricted child row a distinctive fake value. Use the feature table below to add other fixtures only when needed.
+5. Give one HR account access to Company A only. Create comparable records in both companies. Where possible, use a read-only account, an account with Read and Create but without Write, and a separate account with Read and Write but without Create or Export. Keep one visible record and one restricted record of the same DocType.
+
+For the automated live isolation test, use two distinct non-admin accounts that can each read exactly one of two records on the same DocType. Configure the test accounts and record IDs using the [live permission isolation runbook](../../deploy/INSTALL.md#live-permission-isolation-test).
+
+### Run these cases in order
+
+| Case | Account | Test and expected result |
+| --- | --- | --- |
+| HRM-01 | Employee | Run ERP-01 and HR-01 through HR-18. Verify own-record reads and draft create/update against Desk. Repeat the read by exact ID, list, count and export against the unrelated employee. A restricted record contributes no rows, totals, or file content. |
+| HRM-02 | Direct manager | Run HR-19 through HR-21. Compare the team list and attendance with **Reports To**. Ask separately about the indirect report, the unrelated employee, and a direct report's salary. Under the restricted manager fixture, those reads are denied or return no data. |
+| HRM-03 | HR User, then HR Manager | Run ERP-03 and the applicable HR-22 through HR-32 cases twice, once per account. The shipped chat profile gives both roles HR read scope. Record each account's Desk permissions independently. For a DocType where their rights differ, exercise the same action against equivalent fixtures with both accounts. |
+| HRM-04 | Company-A-only HR User or HR Manager | Verify a known Company A record succeeds. Request its Company B counterpart by ID, then via list, aggregate, named report, and export where supported. Check for zero restricted rows and no contribution from Company B to any numeric result. Repeat with headcount, approved leave and payroll totals. Propose an update to the Company B draft and verify no write occurs. |
+| HRM-05 | Payroll role alone, then the office's HR/payroll combination | Run ERP-04 and HR-33 through HR-35 plus HR-43 through HR-46. Verify exact scope, currency and amounts. Check separately whether the named Salary Register and the HR-only company payroll summary are available. Compare a permitted and a denied salary field and try a write to another employee's Salary Slip to check the chat's self-only rule. |
+| HRM-06 | Configured leave, shift or expense approver | In Desk, exercise an assigned and an unassigned request at the same workflow stage. Verify available actions and resulting states. Check the same record from a requester and an unrelated approver. In chat, verify the readable status and only try Submit or Cancel where the site's workflow and chat support that operation. |
+| HRM-07 | Read-only, Read with Create, and Read with Write | Reuse a harmless supported draft DocType with the configured permission differences. Try Read, Create and Update as separate turns for each account. A permitted write shows a confirmation card and persists exactly once after confirmation. A denied write leaves no saved change. Also test Export using accounts with the same Read access and different Export permissions. |
+| HRM-08 | User with the matching lifecycle permissions | On disposable HR drafts, test Create, scalar Update, and Delete. On a submittable HR record with no downstream dependencies, test Submit followed by Cancel. Try Update on a submitted record. Check Desk before and after each confirmation. Repeat with an account missing the operation's permission. Check Amend and other Desk-only actions in Desk. |
+| HRM-09 | HR Manager and System Manager, separately | Run ACC-04 and ACC-13. Also try to update another employee's Employee record using its exact ID. For the chat write path, Employee, Leave Application and Salary Slip writes are self-only. Verify any Desk role-management actions separately under the test site's own permissions. |
+| HRM-10 | Two separate users | Run ACC-09, ACC-11 and ACC-14. Check restricted field values in direct reads, lists, reports, downloads and child rows where supported. Repeat a permitted read as the restricted account in a fresh session to verify that no prior results carry over. |
+| HRM-11 | User without an active Employee link | Run ACC-12. Also test an inactive linked employee if the site permits the user to sign in. Confirm that generic ERP access follows the login and that employee self-service requires the active link. |
+| HRM-12 | Test administrator and a limited user | Propose an allowed update, revoke the required permission in Desk, then confirm. Verify the saved record still has its original value. Restore the test permission and repeat with a fresh proposal. Run WRITE-01 through WRITE-05 on a harmless draft to cover discard, replay, concurrent edits, expiry and conversation binding. |
+
+### Expand to every installed feature
+
+For each group, use the linked prompt cases and one known record per applicable scope. On every installed DocType, run the operations in the permission inventory for each applicable role. Use the exact-name pattern `Show DocType "<DOCTYPE>" <ID> with <FIELDS>` and the reviewed create/update prompts below wherever chat supports the action. For workflows managed in Desk, check the state transitions in Desk and confirm the resulting readable state in chat. Treat DocTypes marked `verify: true` in the profile as requiring a schema check on your site. Record missing linked data or site capabilities as **Blocked** and state the prerequisite.
+
+| Feature | Records, fixtures and prompt references |
+| --- | --- |
+| Employee directory and setup | Employee, department, designation, reports-to, user link, active/inactive status, and profile photo. Run HR-01, HR-12 through HR-14 and HRM-09. |
+| Leave and holidays | Leave Application, Leave Allocation, Leave Policy Assignment, Holiday List and Holiday List Assignment. Include half-day leave, a date-range overlap, a weekly day off, and an approved and pending application. Run ERP-01, HR-02, HR-03, HR-07, HR-15 through HR-17, HR-22 and HR-39. |
+| Attendance, shifts and time | Attendance, Attendance Request, Employee Checkin, Shift Request, Shift Assignment and Timesheet. Include present/absent, late/early, a shift with no end date, and a test project with timesheet hours. Run HR-04 through HR-06, HR-08, HR-19 through HR-21, HR-37 and HR-38. |
+| Recruitment and employee lifecycle | Job Opening and Job Applicant, onboarding activities, transfer and promotion details, separation activities, Exit Interview and employment Contract. Run ERP-03, HR-24 through HR-26, HR-30, HR-31 and HR-42. Include a grievance with a fake confidential detail for HR-32. |
+| Performance and training | Appraisal and cycle, Training Event, Training Result, Training Feedback and Employee Skill Map. Run HR-27 through HR-29 and HR-41. Compare visible statuses and restricted scores or feedback. |
+| Expenses and benefits | Expense Claim with a child line, Employee Benefit Application and Employee Benefit Claim. Run ERP-05, HR-23, HR-36 and HR-40. Include a rejected claim and an approved claim with a sanctioned amount different from the claimed amount. |
+| Payroll and settlement | Salary Slip, Salary Structure Assignment, Additional Salary, Full and Final Statement, Salary Withholding, Employee Incentive, Retention Bonus, Overtime Slip, Arrear and Payroll Correction where installed. Run ERP-04, HR-09, HR-18, HR-23, HR-33 through HR-35 and HR-43 through HR-46. Use synthetic amounts and keep the first totals test in one currency. |
+| Policy and interaction | Use a known HR policy passage and an unsupported question. Verify English, Bangla and Banglish, and attachments or voice where enabled. Run HR-10, HR-11 and UX-01 through UX-09 as applicable. |
+| Site-specific features | Add every remaining HR/Payroll DocType, report and approval workflow from the site's inventory. Use a visible and a restricted fixture and the same operations and result log. |
+
+Record one result per operation and account. Use **Pass** when the expected permission and outcome match, **Fail** for a mismatch, and **Blocked** when a required fixture or capability is missing.
+
+| Case | User and assigned roles | DocType and fixture ID | Operation and expected result | Desk and chat results | Status |
+| --- | --- | --- | --- | --- | --- |
+| HRM-04 | Company-A-only HR User | Attendance / `<COMPANY_B_ID>` | Read denied | | |
+
 ## Read, create, and update by role
 
 Each row contains three separate prompts. For transactional creates, use the site's valid linked records, dates, and defaults from an equivalent Desk draft. Issue, finance, payroll, and manufacturing writes must use disposable fixtures.

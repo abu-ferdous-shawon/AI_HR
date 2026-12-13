@@ -2,12 +2,15 @@
 import base64
 import json
 import logging
+import re
 
 import httpx
 
 from app.core.llm.base import LLMBusy, LLMError, LLMProvider, LLMResponse, Message, ToolCall
 
 log = logging.getLogger(__name__)
+_TOKEN_LIMIT = re.compile(r"\b(I?TPM|OTPM)\b\)?\s*:\s*Limit\s+(\d+),\s*Requested\s+(\d+)", re.I)
+_MAX_COMPLETION_TOKENS = 2048
 
 
 def _messages(system_prompt: str, messages: list[Message]) -> list[dict]:
@@ -56,7 +59,11 @@ class GroqProvider(LLMProvider):
 
     def generate(self, system_prompt: str, messages: list[Message],
                  tools: list[dict] | None = None) -> LLMResponse:
-        payload = {"model": self.model, "messages": _messages(system_prompt, messages)}
+        payload = {
+            "model": self.model,
+            "messages": _messages(system_prompt, messages),
+            "max_completion_tokens": _MAX_COMPLETION_TOKENS,
+        }
         if tools:
             payload["tools"] = [
                 {"type": "function", "function": {
@@ -65,12 +72,16 @@ class GroqProvider(LLMProvider):
                 for tool in tools
             ]
         try:
-            response = self.client.post("chat/completions", json=payload)
+            request = self.client.build_request("POST", "chat/completions", json=payload)
+            response = self.client.send(request)
         except httpx.RequestError as exc:
             log.warning("GroqCloud transport failure (%s)", type(exc).__name__)
             raise LLMBusy("Could not reach GroqCloud") from None
         if not response.is_success:
-            log.warning("GroqCloud request failed (HTTP %d)", response.status_code)
+            log.warning("GroqCloud request failed (HTTP %d, model=%s, request_bytes=%d)",
+                        response.status_code, self.model, len(request.content))
+            if response.status_code == 413 and (limit := _TOKEN_LIMIT.search(response.text)):
+                log.warning("GroqCloud token quota exceeded (%s, limit=%s, requested=%s)", *limit.groups())
             if response.status_code in (429, 500, 502, 503, 504):
                 raise LLMBusy(f"GroqCloud is temporarily unavailable (HTTP {response.status_code})")
             raise LLMError(f"GroqCloud request failed (HTTP {response.status_code})")

@@ -2,11 +2,12 @@ import json
 from unittest.mock import Mock
 
 import httpx
+import pytest
 from google.genai import errors
 
 from app.core import agent
 from app.core.llm import fallback
-from app.core.llm.base import LLMBusy, LLMResponse, Message, ToolCall
+from app.core.llm.base import LLMBusy, LLMError, LLMResponse, Message, ToolCall
 from app.core.llm.chat_completions import GroqProvider
 from app.core.llm.gemini import GeminiProvider
 from app.core.security import UserContext
@@ -46,6 +47,7 @@ def test_rate_limit_mid_turn_replays_tool_results_and_routes_other_users(monkeyp
         turn = fallback.FallbackTurn(primary, alternate, cooldown)
         assert turn.generate("system", history).text == "ok"
         _, _, assistant, result = requests[0]["messages"]
+        assert requests[0]["max_completion_tokens"] == 2048
         assert assistant["tool_calls"][0]["id"] == result["tool_call_id"]
         assert json.loads(result["content"]) == {"balance": 5}
         assert fallback.FallbackTurn(primary, alternate, cooldown).generate("system", history).text == "ok"
@@ -73,6 +75,21 @@ def test_only_one_request_probes_after_cooldown(monkeypatch):
     assert fallback.FallbackTurn(primary, secondary, cooldown).generate("system", []).text == "recovered"
     assert primary.generate.call_count == secondary.generate.call_count == 2
 
+
+def test_groq_logs_only_the_token_quota_figures_for_oversized_requests(caplog):
+    provider = GroqProvider("test", "test")
+    provider.client.close()
+    transport = httpx.MockTransport(lambda _: httpx.Response(413, json={"error": {
+        "message": "Request too large for account private-id (ITPM): Limit 7000, Requested 8200",
+    }}))
+    with httpx.Client(base_url="https://api.groq.com/openai/v1", transport=transport) as client:
+        provider.client = client
+        with pytest.raises(LLMError, match="HTTP 413"):
+            provider.generate("system", [Message("user", "private message")])
+
+    assert "ITPM, limit=7000, requested=8200" in caplog.text
+    assert "private-id" not in caplog.text
+    assert "private message" not in caplog.text
 
 
 def test_agent_does_not_execute_a_completed_tool_again_on_fallback(monkeypatch):

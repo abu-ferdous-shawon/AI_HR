@@ -107,9 +107,12 @@ class GeminiProvider(LLMProvider):
                 delay = _retry_delay(exc)
                 if self.fail_fast:
                     code = getattr(exc, "code", None)
-                    transient = isinstance(exc, (httpx.TransportError, httpx2.TransportError))
-                    if delay is not None or code in (500, 502, 503, 504) or transient:
+                    if delay is not None or code in (500, 502, 503, 504):
+                        log.warning("Gemini temporarily unavailable (HTTP %s)", 429 if delay is not None else code)
                         raise LLMBusy("Gemini is temporarily unavailable", retry_after=delay or 10.0) from None
+                    if isinstance(exc, (httpx.TransportError, httpx2.TransportError)):
+                        log.warning("Gemini transport failure (%s)", type(exc).__name__)
+                        raise LLMBusy("Could not reach Gemini") from None
                     raise LLMError(f"Gemini request failed ({self.model})") from None
                 if delay is None:                      # not a rate limit: do not retry
                     raise LLMError(f"Gemini request failed ({self.model}): {exc}") from exc

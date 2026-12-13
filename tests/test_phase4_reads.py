@@ -140,6 +140,8 @@ def test_misspelled_quotation_read_verifies_the_actual_doctype(site_index, monke
 
 
 @pytest.mark.parametrize("question, expected", [
+    ("Show my attendance from 2026-10-01 through 2026-10-31, including late arrivals, early exits, and the daily status.",
+     [("get_attendance", {"from_date": "2026-10-01", "to_date": "2026-10-31"})]),
     ("Show my approved leave applications that overlap 2026-10-01 through 2026-10-31. "
      "Include dates, leave types, and the total approved days per type.",
      [("get_my_leave_history", {"from_date": "2026-10-01", "to_date": "2026-10-31", "status": "Approved"})]),
@@ -366,9 +368,14 @@ def test_chat_entry_point_uses_signed_in_context_and_indexed_tool(site_index, mo
 
         def generate(self, system, messages, tools):
             assert "Example Ltd" in system and USER.user_id not in system
-            assert "query_records" in {tool["name"] for tool in tools}
+            tool_names = {tool["name"] for tool in tools}
+            assert "query_records" in tool_names
+            assert "search_schema" not in tool_names
             if messages[-1].role == "user":
                 self.attempts += 1
+                if self.attempts == 1:
+                    verified = json.loads(system.splitlines()[-1])
+                    assert [schema["name"] for schema in verified["schemas"]] == ["Leave Application"]
                 if missed_tool and self.attempts == 1:
                     return LLMResponse(text="I would query the leave applications.")
                 if missed_tool:
